@@ -12,6 +12,8 @@ Measured 17 December 2026 with cuda2metal 0.2.0 on an M4 Pro with macOS 26.7 and
 | Need a GPU library that has no version here | 108 | 38 |
 | Need a file or package that was not on the test machine: MPI, Boost, OpenMP, data headers... | 61 | 55 |
 
+More programs fail on a gap than in 0.1.0 because 76 fewer stop earlier, at a missing library or file. Of the programs that get as far as a full translation, 360 of 485 build now; it was 319 of 409.
+
 **These programs were compiled, not run.** "Built" means the translation is valid Metal and C++ and that shared structs have the same size on both sides. It does not prove the results are right; the programs in [tests/programs](../tests/programs) do that for the features they use.
 
 ## Repeat it

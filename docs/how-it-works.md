@@ -5,8 +5,8 @@ About 3,900 lines of Python with no dependencies, plus a runtime in Objective-C+
 ```
 foo.cu ──> clang.py ──> analyze.py ──> metal.py ──> metal/foo.metal
              │                    └──> host.py  ──> foo.cpp
+             │                                  └─> check/foo.cpp   the kernels as CPU code, for make check
              └ Xcode's own libclang reads CUDA; parse/ declares what the CUDA toolkit would
-                                  └──> host.py  ──> check/foo.cpp   the kernels as CPU code, for make check
 ```
 
 **Reading.** Apple's `libclang.dylib` understands CUDA syntax, including `<<<...>>>`. `clang.py` binds the sixty or so functions needed with `ctypes`. `parse/c2m_device_api.h` and `runtime/cuda_runtime.h` stand in for NVIDIA's headers.
