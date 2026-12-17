@@ -1,6 +1,6 @@
 # cuda2metal
 
-Port CUDA projects to Metal. You give it `.cu` files; it gives you Metal shaders you can read and maintain, host code that builds on a Mac, and a list of what is left for you to do.
+Port CUDA projects to Metal. You give it `.cu` files; it gives you Metal shaders you can read and maintain, host code that builds on a Mac, and a check that the GPU gets the same answers as the original code.
 
 ![A path tracer written in CUDA, running on an Apple GPU](docs/raytracer.jpg)
 
@@ -8,7 +8,9 @@ Port CUDA projects to Metal. You give it `.cu` files; it gives you Metal shaders
 
 - **Nothing to install** beyond Apple's command line tools: no CUDA toolkit, no NVIDIA GPU, no Python packages.
 - **The output is yours.** It does not depend on this tool. Comments, names and formatting survive.
+- **It checks the port.** `cuda2metal check` runs your kernels twice, the original source on the CPU and the Metal version on the GPU, and shows the first value that differs. You do not need an NVIDIA card.
 - **It says what it could not do.** Code with no faithful Metal equivalent gets a message with the line, the reason and a fix, instead of a guess.
+- **Pointers work as in CUDA.** Memory has one address for CPU and GPU, so linked structures and pointers inside structs just work.
 
 ## Try it
 
@@ -27,17 +29,39 @@ python3 -m cuda2metal port my_project/ -I my_project/include -o my_project_metal
 make -C my_project_metal
 ```
 
+Then see whether the port is right:
+
+```bash
+make -C my_project_metal check
+```
+
+```
+cuda2metal check: every kernel on the CPU and on the GPU
+  scan_block                        2 launches,   2 checked: identical
+  matmul                            1 launches,   1 checked: identical
+  nbody                             1 launches,   1 checked: DIFFERENT
+      launch 1, acc[0] (byte 0): 38.344532 on the CPU, 1.98950851 on the GPU (1024 of 1024 differ)
+  bitonic                          78 launches,   5 checked: identical
+```
+
+That is part of the output for [tests/programs/algorithms.cu](tests/programs/algorithms.cu) after I removed one `* inv` from the n-body kernel in the Metal file. The check works on Metal files you have edited by hand, which is when you need it most.
+
 To get a `cuda2metal` command instead, run `pip install .` in the folder.
 
 | Command | What it does |
 |---|---|
 | `port <files or folder> -o <folder>` | translate; `--build` also builds |
 | `run <files> --args ...` | translate, build and run once, for a quick look |
+| `check <files> --args ...` | the same, comparing every kernel with the CPU; `--cpu-only` leaves the GPU alone |
 | `scan <files or folder>` | report what a port would involve, without writing anything |
 | `explain C2M103` | explain a message |
 | `doctor` | check this machine |
 
 `-I`, `-D` and `--std` work as they do for a compiler.
+
+### Endless loops and your screen
+
+The GPU that runs your kernel also draws your desktop. A kernel that never ends can freeze the whole Mac until you hold down the power button; that happened while this tool was being written. So `run` and `check` build kernels in a safe mode that counts loop steps and stops a thread after 2 million (`--max-steps` changes it), and `check` tries each kernel on the CPU first. Ports are built without the counting; `port --guard` adds it. Run `check` before your first real run.
 
 ## What you get
 
@@ -105,32 +129,33 @@ Makefile        builds it
 metal/*.metal   the kernels
 *.cpp, *.h      your host code; cudaMalloc, cudaMemcpy, streams and events still work
 c2m/            the CUDA runtime API on Metal and CUDA's device functions, to keep, trim or replace
+check/          the original kernels as CPU code, for `make check`; delete it when you are done
 ```
 
 ## How well it works
 
-**Correctness.** 53 tests. Eleven programs run on the GPU and compare every result with the CPU: 34 math functions, every atomic, warp shuffles and votes, textures, streams, half precision, C++ features, and whole algorithms (sorting, prefix sums, matrix products, n-body). Emulated `double` matches the CPU **bit for bit** on 3.1 million cases for each of 12 operations.
+**Correctness.** 68 tests. 14 programs run on the GPU and compare every result with the CPU: 34 math functions, every atomic, warp shuffles and votes, textures, streams, half precision, C++ features, cooperative groups, the libraries, and whole algorithms (sorting, prefix sums, matrix products, n-body). Emulated `double` matches the CPU **bit for bit** on 3.1 million cases for each of 12 operations.
 
 **Coverage.** I ran it over [HeCBench](https://github.com/zjin-lcf/HeCBench), 578 CUDA programs written by other people, with no changes to any of them:
 
 | | Programs |
 |---|---|
-| Need a GPU library with no Mac version here (cuBLAS, Thrust, ...) | 108 |
-| Need a file or package that was not on my machine (MPI, Boost, ...) | 61 |
-| **The other 409:** translated and built | **319** (1,089 kernels) |
-| ... stopped with a message saying what needs a person | 33 |
-| ... failed because of a gap in cuda2metal | 57 |
+| Need a GPU library with no version here (cuSPARSE, cuBLASLt, cuSOLVER, cuDNN, ...) | 38 |
+| Need a file or package that was not on my machine (MPI, Boost, ...) | 55 |
+| **The other 485:** translated and built | **360** (1,235 kernels) |
+| ... stopped with a message saying what needs a person | 32 |
+| ... failed because of a gap in cuda2metal | 93 |
 
-Building is not the same as giving right answers, and I have **not** run those 319 programs. [docs/hecbench.md](docs/hecbench.md) has the details and how to repeat it.
+Building is not the same as giving right answers, and I have **not** run those 360 programs. [docs/hecbench.md](docs/hecbench.md) has the details and how to repeat it.
 
 **Tested on** an M4 Pro with macOS 26.7 and Xcode 27. Other Macs should work but have not been tried.
 
 ## What to expect
 
 - **`double` works but is slow.** Apple GPUs have none, so it is done with integers: about 60 times the cost of `float` for adding and multiplying, 11 for dividing.
-- **32 KB of shared memory per block**, 31 kernel arguments, and no recursion, function pointers, goto, inheritance or cooperative groups. The messages tell you when you hit one of these.
+- **32 KB of shared memory per block**, and no recursion, function pointers, goto, virtual functions, atomics on `double`, or barriers across the whole grid. The messages tell you when you hit one of these.
 - **Very small floats become zero.** Apple GPUs flush subnormal numbers (below about 10⁻³⁸); NVIDIA GPUs keep them.
-- **CUDA libraries are not translated.** [The guide](docs/porting-guide.md#libraries) lists the Apple framework closest to each.
+- **Common library calls run on the CPU.** cuBLAS (through Apple's Accelerate), cuFFT, cuRAND, and the much-used parts of Thrust and CUB are included. They share memory with the GPU, so nothing is copied, but a huge sort or transform will be slower than on a GPU. cuRAND gives different numbers than NVIDIA's. [The guide](docs/porting-guide.md#libraries) covers the rest.
 
 ## Is this the right tool?
 

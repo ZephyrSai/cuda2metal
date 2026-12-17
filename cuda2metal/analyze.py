@@ -17,7 +17,10 @@ PARSE_ARGS = ["-x", "cuda", "--cuda-host-only", "-nocudainc", "-nocudalib", "-DC
 BUILTIN_VARS = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 LANE_FUNCS = {"__shfl_sync", "__shfl_down_sync", "__shfl_up_sync", "__shfl_xor_sync", "__shfl", "__shfl_down", "__shfl_up", "__shfl_xor"}
 WARP_FUNCS = LANE_FUNCS | {"__ballot_sync", "__any_sync", "__all_sync", "__ballot", "__any", "__all", "__activemask", "__syncwarp", "__match_any_sync", "__match_all_sync"}
-NO_METAL = {"__syncthreads_count", "__syncthreads_and", "__syncthreads_or", "__trap", "atomicCAS:unsigned short", "__nanosleep"}
+VOTES = {"__syncthreads_count", "__syncthreads_and", "__syncthreads_or"}
+# functions of the kit's own headers that need the kernel's indices: what the translator adds in front of their arguments
+NEEDS = {"this_thread_block": ("threadIdx", "blockDim", "simdLane"), "this_grid": ("threadIdx", "blockIdx", "blockDim", "gridDim"), "coalesced_threads": ("simdLane",)}
+NO_METAL = {"__trap", "atomicCAS:unsigned short", "__nanosleep"}
 VECTOR = re.compile(r"^(?:const |volatile )*(u?(?:char|short|int|long|longlong)|float|double)([1234])$")
 FUNCS = ("FunctionDecl", "FunctionTemplate", "CXXMethod", "CXXConstructor", "CXXConversion", "CXXDestructor")
 RECORDS = ("StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization")
@@ -120,7 +123,9 @@ class Unit:
         self.path = os.path.realpath(path)
         self.diags = diags
         self.strict = "--strict-double" in args
-        args = [a for a in args if a != "--strict-double"]
+        self.guard = "--guard" in args      # count loop steps, so that no kernel can run forever
+        self._barriers = {}
+        args = [a for a in args if a not in ("--strict-double", "--guard")]
         self.args = args
         self.expanded = {}                  # files with some macro uses written out
         wanted = {}
@@ -138,7 +143,8 @@ class Unit:
             del self._project
         tu, errors, self.includes, self.skipped = clang.parse(self.path, PARSE_ARGS + args, self.expanded)
         self.tu = tu
-        self.errors = [t for s, t in errors if s >= 3]
+        # Thrust's algorithms run on the host here and may call functions written for the device only
+        self.errors = [t for s, t in errors if s >= 3 and not ("reference to __device__ function" in t and any(x in f for f in self.includes for x in ("/thrust/", "/cub/")))]
         self.items, self.by_file = [], {}
         raw = []
         self._collect(tu, (), raw)
@@ -371,8 +377,10 @@ class Unit:
                             if h not in v.hidden:
                                 v.hidden.append(h)
                                 grew = True
-                        if "warp" in callee.variant.flags:
-                            v.flags.add("warp")
+                        for x in ("warp", "texture"):
+                            if x in callee.variant.flags and x not in v.flags:
+                                v.flags.add(x)
+                                grew = True
             if not grew:
                 break
         self.reached = []
@@ -399,6 +407,27 @@ class Unit:
             cx = self.contexts[key] = Flow(self, fn, fn.variants[vkey], cursor, spaces, this)
             cx.run()
         return cx
+
+    def has_barrier(self, cursor):
+        """does this code, or anything it calls, wait for the rest of the block?"""
+        for x in cursor.walk():
+            if x.kind != "CallExpr":
+                continue
+            r = x.referenced
+            if r.null:
+                continue
+            name = r.name.split("<")[0]
+            if name in VOTES or name == "__syncthreads" or (not self.is_project(r.location[0]) and (name == "sync" or r.parent.name.split("<")[0] in ("BlockReduce", "BlockScan"))):
+                return True
+            d = r.definition
+            if not d.null and self.is_project(d.location[0]):
+                u = d.usr
+                if u not in self._barriers:
+                    self._barriers[u] = False           # also ends the search in recursive code
+                    self._barriers[u] = self.has_barrier(d)
+                if self._barriers[u]:
+                    return True
+        return False
 
     def field(self, cursor):
         loc = cursor.location[:2]
@@ -446,6 +475,7 @@ class Flow:
                 self.edits, self.calls, self.literals, self.diags = Edits(), [], [], []
                 self.hidden, self.flags, self.double, self.in_macro, self.unused = [], set(), False, [], set()
                 self.ret_locs, self.int_double = [], []
+                self.local_guard, self.in_lambda, self.guarded_lambda = False, False, False
                 for p in self.cursor.args:
                     self._note_type(p.type)
                 if self.cursor.kind != "CXXConstructor":
@@ -454,6 +484,7 @@ class Flow:
                     if k.kind in ("CompoundStmt", "CXXTryStmt") or (self.fn.is_ctor and k.kind not in ("ParmDecl",) and not k.kind.startswith("attribute")):
                         self.ev(k)
                 self._ctor_fields()
+                self._guard_declarations()
                 if not self.changed:
                     break
         self.running = False
@@ -539,10 +570,12 @@ class Flow:
                     first += 1
                 continue
             break
-        self.edit(file, first, first, lv[m - 1] + " ")
+        # Metal refuses `device T* device*` in buffers, so a pointer kept in memory the host can see is wrapped
+        wrap = [m - 2 - i >= 0 and lv[m - 2 - i] in ("device", "constant") for i in range(len(stars))]
+        self.edit(file, first, first, "".join("%s c2m::ptr<" % lv[m - 2 - i] for i in reversed(range(len(stars))) if wrap[i]) + lv[m - 1] + " ")
         for i, t in enumerate(stars):
             if m - 2 - i >= 0:
-                self.edit(file, t.end, t.end, " %s " % lv[m - 2 - i])
+                self.edit(file, t.end, t.end, ">" if wrap[i] else " %s " % lv[m - 2 - i])
         return True
 
     def header(self, cursor):
@@ -612,6 +645,9 @@ class Flow:
         fn = getattr(self, "_" + e.kind, None)
         if fn:
             return fn(e)
+        return self._children(e)
+
+    def _children(self, e):
         out = (None, [])
         kids = e.kids
         if e.kind.endswith("Stmt") and e.kind != "ReturnStmt":
@@ -624,6 +660,43 @@ class Flow:
         for k in kids:
             out = self.ev(k)
         return out
+
+    def _loop(self, e):
+        out = self._children(e)
+        if not self.unit.guard:
+            return out
+        body = e.kids[0] if e.kind == "DoStmt" else e.kids[-1]
+        (f, s, _), end = body.start, body.end[1]
+        macro = self.macro_at(f, e.start[1]) or self.macro_at(f, s)
+        if macro:
+            self.in_macro.append((True, macro))
+            return out
+        src = self.unit.src(f)
+        local = self.fn.is_ctor or self.fn.name.startswith("operator") or self.in_lambda
+        if not local:
+            self._hidden(("extra", "guard"))
+        elif self.in_lambda:
+            self.guarded_lambda = True
+        else:
+            self.local_guard = True
+        # every thread goes round a loop with a barrier equally often, so counting rounds stops them all together
+        check = "if (c2m_guard.%s()) break;" % ("round" if self.unit.has_barrier(body) else "stop")
+        if src.text[s] == "{":
+            self.edits.insert(s + 1, " " + check, first=True)
+        else:
+            if src.text[end - 1] not in ";}":
+                end = src.next(end, ";").end
+            self.edits.insert(s, "{ %s " % check, first=True)
+            self.edits.insert(end, " }")
+        return out
+
+    _ForStmt = _WhileStmt = _DoStmt = _CXXForRangeStmt = _loop
+
+    def _guard_declarations(self):
+        """constructors and operators cannot take an extra argument, so they count for themselves"""
+        body = next((k for k in self.cursor.kids if k.kind == "CompoundStmt"), None)
+        if self.local_guard and body is not None:
+            self.edits.insert(body.start[1] + 1, " c2m::guard c2m_guard = {nullptr, 0, 0};", first=True)
 
     def rvalue(self, e):
         """evaluate, turning an array into a pointer to its first element"""
@@ -793,7 +866,7 @@ class Flow:
     def _hidden(self, h, cursor=None):
         if h not in self.hidden:
             self.hidden.append(h)
-        if h[0] != "builtin":
+        if h[0] not in ("builtin", "extra"):
             self.unit.globals[h[1]] = cursor
             if h[1] not in self.unit.unique:
                 taken, n, k = set(self.unit.unique.values()), cursor.name, 2
@@ -1072,6 +1145,15 @@ class Flow:
         return (None, [])
 
     def _LambdaExpr(self, e):
+        before, self.in_lambda, self.guarded_lambda = (self.in_lambda, self.guarded_lambda), True, False
+        out = self._lambda(e)
+        if self.guarded_lambda:
+            body = next(k for k in e.kids if k.kind == "CompoundStmt")
+            self.edits.insert(body.start[1] + 1, " c2m::guard c2m_guard = {nullptr, 0, 0};", first=True)
+        self.in_lambda, self.guarded_lambda = before
+        return out
+
+    def _lambda(self, e):
         for k in e.kids:
             if k.kind == "ParmDecl":
                 lv = self.vars.setdefault(k.location[:2], [None] * levels_of(k.type))
@@ -1283,6 +1365,22 @@ class Flow:
             self.edit(f, end, end, ")")
         return (None, [])
 
+    def _insert_arguments(self, e, head, name, names):
+        """put extra arguments in front of the ones written"""
+        h = self._peel(head) if head is not None else None
+        f, o = h.location[:2] if h is not None else e.start[:2]
+        if not self.unit.is_project(f):
+            return
+        src = self.unit.src(f)
+        if src.text[o:o + len(name)] != name:
+            if self.macro_at(f, o):
+                self.in_macro.append((True, self.macro_at(f, o)))
+            else:
+                self.diag("C2M111", e, name)
+            return
+        t = src.next(o + len(name), "(")
+        self.edits.insert(t.end, names + ("" if src.next(t.end).text == ")" else ", "), first=True)
+
     def _library_call(self, e, r, name, args):
         lvs = []
         head = e.kids[0] if e.kids else None
@@ -1291,6 +1389,14 @@ class Flow:
             self.ev(head)
         for a in args:
             lvs.append(self.rvalue(a) if (a.type.is_pointer or a.type.is_array) else self.ev(a)[1])
+        for a in args:                          # functors handed to the kit's own templates, such as cub's Reduce
+            t = strip(a.type)
+            if t.is_record and self.unit.is_project(t.decl.location[0]):
+                d = t.decl if t.decl.definition.null else t.decl.definition
+                for k in d.kids:
+                    if k.kind == "CXXMethod" and k.name.startswith("operator()"):
+                        m = k if k.definition.null else k.definition
+                        self.calls.append((self.fn, None, self.unit.analyze(m, tuple(("thread",) * param_levels(p) for p in m.args), "thread"), False))
         if name in WARP_FUNCS:
             self.flags.add("warp")
             if name in LANE_FUNCS:
@@ -1301,14 +1407,33 @@ class Flow:
             if t.replace("volatile ", "") == "double":
                 self.diag("C2M117", e, "%s on double" % name)
             elif "long" in t:
-                if name in ("atomicMin", "atomicMax") and "unsigned" in t and e.start[:2] in self.unused:
-                    self.flags.add("atomic64minmax")
-                elif name.split("_")[0] not in ("atomicAdd", "atomicSub"):
-                    self.diag("C2M116", e, name)
-                elif e.start[:2] not in self.unused:
+                op, unused = name.split("_")[0], e.start[:2] in self.unused
+                if op in ("atomicAdd", "atomicSub") and not unused:
                     self.diag("C2M104", e, "%s returns a value that is used" % name)
+                elif op in ("atomicMin", "atomicMax") and "unsigned" in t and unused and lvs[0][:1] == ["device"]:
+                    self.flags.add("atomic64minmax")
+                elif op not in ("atomicAdd", "atomicSub"):
+                    self.diag("C2M116", e, name)
             elif "short" in t:
                 self.diag("C2M112", e, "%s on 16-bit values" % name)
+        if name.startswith("tex"):
+            self.flags.add("texture")
+        if name in VOTES:
+            self._hidden(("extra", "votes"))
+            self._insert_arguments(e, head, name, "votes")
+        if r.kind != "CXXConstructor" and r.parent.name.split("<")[0] in ("BlockReduce", "WarpReduce", "BlockScan"):
+            for x in ("threadIdx", "blockDim", "simdLane"):
+                self._hidden(("builtin", x))
+            self._insert_arguments(e, head, name, "threadIdx, blockDim, simdLane")
+            self.flags.add("warp")
+        if name in NEEDS:
+            for x in NEEDS[name]:
+                self._hidden(("builtin", x))
+            self._insert_arguments(e, head, name, ", ".join(NEEDS[name]))
+            if name != "this_grid":
+                self.flags.add("warp")
+        if name == "sync" and "grid_group" in (r.parent.name or ""):
+            self.diag("C2M107", e, "a barrier across the whole grid")
         if name in NO_METAL:
             self.diag("C2M112", e, name)
         if name in ("malloc", "free", "operator new", "operator delete"):

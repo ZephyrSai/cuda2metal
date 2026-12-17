@@ -1,7 +1,8 @@
 /* The CUDA runtime API on Metal. Part of cuda2metal (MIT License). Build with -fobjc-arc, link Metal and Foundation.
  *
  * How it maps:
- *   cudaMalloc         an MTLBuffer in shared storage; the pointer returned is its gpuAddress
+ *   cudaMalloc         an MTLBuffer in shared storage whose pages are also mapped into this process at the buffer's
+ *                      GPU address, so one pointer works on both sides, as with CUDA's managed memory
  *   kernel launch      one dispatchThreadgroups in a serial compute encoder of the stream's command buffer
  *   stream             an MTLCommandQueue plus an MTLSharedEvent whose value counts committed command buffers
  *   cudaEvent          a (stream, value) pair; times come from the command buffer's GPUEndTime
@@ -13,7 +14,9 @@
 #import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 
 #include <map>
 #include <memory>
@@ -53,8 +56,9 @@ struct c2mArray {
 
 namespace {
 
-struct Alloc { id<MTLBuffer> buf; uint64_t base; size_t size; size_t pad; };
-struct Symbol { id<MTLBuffer> buf; size_t size; };
+/* mapped: the CPU sees it at its GPU address; skip: bytes before registered memory; twin: the GPU address of memory that is listed in by_cpu */
+struct Alloc { id<MTLBuffer> buf; uint64_t base; size_t size; size_t pages; bool mapped; size_t skip = 0; bool twin = false; };
+struct Symbol { void* p; size_t size; };
 /* layout shared with c2m_texture in cuda2metal_device.h */
 struct TextureRecord { MTLResourceID tex; MTLResourceID sampler; uint64_t linear; uint32_t format, normalized_read, width, height, border, channels, pad[2]; };
 struct TextureEntry { id<MTLBuffer> record; id<MTLTexture> tex; id<MTLSamplerState> sampler; };
@@ -64,10 +68,12 @@ struct Context {
     id<MTLDevice> device;
     id<MTLResidencySet> resident;
     std::map<uint64_t, Alloc> by_gpu, by_cpu;           /* keyed by base address */
+    bool cpu_only = false;                              /* `cuda2metal check --cpu-only`: every address is a CPU address */
     std::unordered_map<const void*, Symbol> symbols;
     std::unordered_map<std::string, id<MTLLibrary>> libraries;
     std::map<uint64_t, TextureEntry> textures;
     std::vector<c2mStream*> streams;                    /* [0] is the default stream */
+    std::vector<std::pair<id<MTLBuffer>, std::string>> guards;   /* safe mode: one flag for each kernel */
     cudaError_t last_error = cudaSuccess;
     bool trace = false;
     size_t allocated = 0;
@@ -78,6 +84,7 @@ Context* ctx() {
         Context* x = new Context;
         x->device = MTLCreateSystemDefaultDevice();
         x->trace = getenv("C2M_TRACE") != nullptr;
+        x->cpu_only = getenv("C2M_CPU_ONLY") != nullptr;
         if (!x->device) { fprintf(stderr, "cuda2metal: no Metal device\n"); return x; }
         MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
         NSError* e = nil;
@@ -154,6 +161,13 @@ cudaError_t drain(c2mStream* s) {
           : e.code == MTLCommandBufferErrorOutOfMemory ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure;
     }
     s->last = nil;
+    for (auto& g : ctx()->guards) {
+        uint32_t* flag = (uint32_t*)g.first.contents;
+        if (!*flag) continue;
+        *flag = 0;
+        fprintf(stderr, "cuda2metal: stopped kernel %s: a thread made too many loop steps. Either it never ends, or it needs a higher --max-steps. Its results are incomplete\n", g.second.c_str());
+        if (r == cudaSuccess) r = cudaErrorLaunchTimeout;
+    }
     return r;
 }
 cudaError_t drain_all() {
@@ -200,16 +214,17 @@ Alloc* find_in(std::map<uint64_t, Alloc>& m, uint64_t a) {
     auto it = m.upper_bound(a);
     if (it == m.begin()) return nullptr;
     --it;
-    return a < it->second.base + it->second.size + it->second.pad ? &it->second : nullptr;
+    return a < it->second.base + it->second.size ? &it->second : nullptr;
 }
 struct Where { id<MTLBuffer> buf; size_t offset; bool gpu; };
-/* GPU addresses win: a CPU pointer is only recognised if it came from cudaMallocManaged/cudaMallocHost/cudaHostRegister */
+/* a CPU-only address is recognised if it came from cudaHostRegister */
 bool locate(const void* p, Where* w) {
     const uint64_t a = (uint64_t)p;
     if (Alloc* g = find_in(ctx()->by_gpu, a)) { *w = {g->buf, (size_t)(a - g->base), true}; return true; }
     if (Alloc* h = find_in(ctx()->by_cpu, a)) { *w = {h->buf, (size_t)(a - h->base), false}; return true; }
     return false;
 }
+Alloc* owner(const void* p) { Alloc* g = find_in(ctx()->by_gpu, (uint64_t)p); return g ? g : find_in(ctx()->by_cpu, (uint64_t)p); }
 /* a CPU view of any pointer */
 char* cpu(const void* p) {
     Where w;
@@ -225,18 +240,37 @@ void make_resident(id<MTLBuffer> b) {
     Context* c = ctx();
     if (c->resident) { [c->resident addAllocation:b]; [c->resident commit]; }
 }
+/* map pages a second time, at the address the GPU gave them; fails if something else lives there */
+bool share(id<MTLBuffer> b, mach_vm_address_t mem, size_t bytes) {
+    if (ctx()->cpu_only) return false;
+    mach_vm_address_t at = b.gpuAddress;
+    vm_prot_t now_prot, max_prot;
+    return mach_vm_remap(mach_task_self(), &at, bytes, 0, VM_FLAGS_FIXED, mach_task_self(), mem, FALSE, &now_prot, &max_prot, VM_INHERIT_NONE) == KERN_SUCCESS;
+}
+void drop_twin(id<MTLBuffer> b) {
+    std::map<uint64_t, Alloc>& m = ctx()->by_gpu;
+    auto it = m.find(b.gpuAddress);
+    if (it == m.end() || !it->second.twin) return;
+    if (it->second.mapped) mach_vm_deallocate(mach_task_self(), it->second.base, it->second.pages);
+    m.erase(it);
+}
 cudaError_t allocate(void** out, size_t size, bool host_visible) {
     Context* c = ctx();
     *out = nullptr;
     if (!c->device) return fail(cudaErrorNoDevice);
     if (size == 0) return cudaSuccess;
-    id<MTLBuffer> b = size <= c->device.maxBufferLength ? [c->device newBufferWithLength:size options:MTLResourceStorageModeShared] : nil;
-    if (!b) return fail(cudaErrorMemoryAllocation);
+    /* fresh pages, wrapped in a buffer without copying, then mapped a second time at the address the GPU gave them */
+    const size_t page = vm_page_size, bytes = (size + page - 1) & ~(page - 1);
+    mach_vm_address_t mem = 0;
+    if (bytes > c->device.maxBufferLength || mach_vm_allocate(mach_task_self(), &mem, bytes, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return fail(cudaErrorMemoryAllocation);
+    id<MTLBuffer> b = [c->device newBufferWithBytesNoCopy:(void*)mem length:bytes options:MTLResourceStorageModeShared
+                                              deallocator:^(void* p, NSUInteger n) { mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)p, n); }];
+    if (!b) { mach_vm_deallocate(mach_task_self(), mem, bytes); return fail(cudaErrorMemoryAllocation); }
+    const bool mapped = share(b, mem, bytes);
     make_resident(b);
     c->allocated += size;
-    const Alloc g = {b, b.gpuAddress, size, 0}, h = {b, (uint64_t)b.contents, size, 0};
-    if (host_visible) { c->by_cpu[h.base] = h; *out = b.contents; }
-    else { c->by_gpu[g.base] = g; *out = (void*)b.gpuAddress; }
+    if (mapped || !(host_visible || c->cpu_only)) { c->by_gpu[b.gpuAddress] = {b, b.gpuAddress, size, bytes, mapped}; *out = (void*)b.gpuAddress; }
+    else { c->by_cpu[mem] = {b, mem, size, bytes, false}; *out = (void*)mem; }      /* not possible: two addresses */
     return cudaSuccess;
 }
 cudaError_t release(void* p) {
@@ -248,7 +282,9 @@ cudaError_t release(void* p) {
     if (it == m->end()) return fail(cudaErrorInvalidDevicePointer);
     const cudaError_t e = drain_all();
     if (c->resident) { [c->resident removeAllocation:it->second.buf]; [c->resident commit]; }
+    drop_twin(it->second.buf);
     c->allocated -= it->second.size;
+    if (it->second.mapped) mach_vm_deallocate(mach_task_self(), it->second.base, it->second.pages);
     m->erase(it);
     return e;
 }
@@ -324,6 +360,7 @@ id<MTLLibrary> load_library(const std::string& name) {
 
 struct KernelState {
     id<MTLFunction> fn;
+    id<MTLBuffer> guard;
     id<MTLComputePipelineState> pso;
     std::map<uint64_t, id<MTLComputePipelineState>> big;     /* rebuilt for blocks larger than the default pipeline allows */
     bool failed = false;
@@ -382,7 +419,7 @@ void kernel::run(const launch& at, const arg* args, unsigned n) {
         std::vector<Where> where(n);
         for (unsigned i = 0; i < n; ++i) {
             if (args[i].kind == arg::pointer && args[i].p && !locate(args[i].p, &where[i])) {
-                fprintf(stderr, "cuda2metal: argument %u of %s (%p) is not device memory; allocate it with cudaMalloc, cudaMallocManaged or cudaMallocHost\n", i + 1, function_.c_str(), args[i].p);
+                fprintf(stderr, "cuda2metal: argument %u of %s (%p) is not memory the GPU can see; allocate it with cudaMalloc, cudaMallocManaged or cudaMallocHost, or pass it to cudaHostRegister\n", i + 1, function_.c_str(), args[i].p);
                 fail(cudaErrorIllegalAddress);
                 return;
             }
@@ -393,6 +430,10 @@ void kernel::run(const launch& at, const arg* args, unsigned n) {
         for (unsigned i = 0; i < n; ++i) {
             const arg& a = args[i];
             if (a.kind == arg::pointer) [x setBuffer:a.p ? where[i].buf : nil offset:a.p ? where[i].offset : 0 atIndex:i];
+            else if (a.kind == arg::runaway) {
+                if (!k->guard) { k->guard = [c->device newBufferWithLength:4 options:MTLResourceStorageModeShared]; c->guards.push_back({k->guard, function_}); }
+                [x setBuffer:k->guard offset:0 atIndex:i];
+            }
             else if (a.kind == arg::symbol) { size_t off; [x setBuffer:(__bridge id<MTLBuffer>)metal_buffer(symbol_address(a.p, a.size), &off) offset:0 atIndex:i]; }
             else if (a.n_pointer_fields) {
                 std::vector<char> copy((const char*)a.p, (const char*)a.p + a.size);
@@ -420,10 +461,9 @@ void* symbol_address(const void* symbol, size_t size) {
         void* p;
         if (allocate(&p, size, false) != cudaSuccess) return nullptr;
         memcpy(cpu(p), symbol, size);
-        Where w; locate(p, &w);
-        it = c->symbols.emplace(symbol, Symbol{w.buf, size}).first;
+        it = c->symbols.emplace(symbol, Symbol{p, size}).first;
     }
-    return (void*)it->second.buf.gpuAddress;
+    return it->second.p;
 }
 cudaError_t symbol_copy(const void* symbol, size_t size, size_t offset, const void* src, void* dst, size_t n) {
     LOCK;
@@ -434,6 +474,17 @@ cudaError_t symbol_copy(const void* symbol, size_t size, size_t offset, const vo
     if (src) memcpy(cpu(p) + offset, cpu(src), n); else memcpy(cpu(dst), cpu(p) + offset, n);
     return e;
 }
+void visit_memory(void (*f)(void*, void*, size_t), void* context) {
+    LOCK;
+    for (auto& a : ctx()->by_gpu) if (a.second.mapped && !a.second.twin) f(context, (void*)a.second.base, a.second.size);
+    for (auto& a : ctx()->by_cpu) f(context, (void*)(a.second.base + a.second.skip), a.second.size - a.second.skip);
+}
+bool cpu_sees_everything() {
+    LOCK;
+    for (auto& a : ctx()->by_gpu) if (!a.second.mapped) return false;
+    return true;
+}
+void report_error(cudaError_t e) { LOCK; fail(e); }
 void* metal_buffer(const void* p, size_t* offset) {
     LOCK;
     Where w;
@@ -454,9 +505,11 @@ cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) {
     LOCK;
     Where w;
     if (!d || !locate(h, &w)) return fail(cudaErrorInvalidValue);
-    /* register the GPU side too, so the result works in every other call */
-    Context* c = ctx();
-    c->by_gpu[w.buf.gpuAddress] = {w.buf, w.buf.gpuAddress, w.buf.length, 0};
+    if (ctx()->cpu_only) { *d = h; return cudaSuccess; }
+    if (!w.gpu && !ctx()->by_gpu.count(w.buf.gpuAddress)) {        /* registered memory */
+        const Alloc& a = *owner(h);
+        ctx()->by_gpu[w.buf.gpuAddress] = {w.buf, w.buf.gpuAddress, a.size, a.pages, share(w.buf, a.base, a.pages), a.skip, true};
+    }
     *d = (void*)(w.buf.gpuAddress + w.offset);
     return cudaSuccess;
 }
@@ -467,14 +520,20 @@ cudaError_t cudaHostRegister(void* p, size_t n, unsigned) {
     id<MTLBuffer> b = [c->device newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:MTLResourceStorageModeShared deallocator:nil];
     if (!b) return fail(cudaErrorInvalidValue);
     make_resident(b);
-    c->by_cpu[lo] = {b, lo, (size_t)(hi - lo), 0};
+    c->by_cpu[lo] = {b, lo, (size_t)(a + n - lo), (size_t)(hi - lo), false, (size_t)(a - lo)};
     return cudaSuccess;
 }
 cudaError_t cudaHostUnregister(void* p) {
     LOCK;
     const uint64_t page = (uint64_t)getpagesize();
     drain_all();
-    return ctx()->by_cpu.erase((uint64_t)p & ~(page - 1)) ? cudaSuccess : fail(cudaErrorInvalidValue);
+    Context* c = ctx();
+    auto it = c->by_cpu.find((uint64_t)p & ~(page - 1));
+    if (it == c->by_cpu.end()) return fail(cudaErrorInvalidValue);
+    if (c->resident) { [c->resident removeAllocation:it->second.buf]; [c->resident commit]; }
+    drop_twin(it->second.buf);
+    c->by_cpu.erase(it);
+    return cudaSuccess;
 }
 cudaError_t cudaMallocPitch(void** p, size_t* pitch, size_t w, size_t h) { *pitch = (w + 255) & ~(size_t)255; return cudaMalloc(p, *pitch * h); }
 
@@ -483,8 +542,9 @@ static cudaError_t copy(void* d, const void* s, size_t n, c2mStream* st, bool as
     if (!d || !s) return fail(cudaErrorInvalidValue);
     Where wd, ws;
     const bool bd = locate(d, &wd), bs = locate(s, &ws);
-    if ((bd && wd.offset + n > wd.buf.length) || (bs && ws.offset + n > ws.buf.length)) return fail(cudaErrorInvalidValue);
-    if (async && bd && bs && wd.buf != ws.buf) {
+    const Alloc *ad = bd ? owner(d) : nullptr, *as = bs ? owner(s) : nullptr;
+    if ((ad && (uint64_t)d + n > ad->base + ad->size) || (as && (uint64_t)s + n > as->base + as->size)) return fail(cudaErrorInvalidValue);
+    if (async && bd && bs && wd.buf != ws.buf && !ctx()->cpu_only) {
         [blit(st) copyFromBuffer:ws.buf sourceOffset:ws.offset toBuffer:wd.buf destinationOffset:wd.offset size:n];
         recorded(st);
         return cudaSuccess;
@@ -512,12 +572,12 @@ cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t st) {
     if (!n) return cudaSuccess;
     Where w;
     if (!known_stream(st)) return fail(cudaErrorInvalidResourceHandle);
-    if (!p || !locate(p, &w) || w.offset + n > w.buf.length) return fail(cudaErrorInvalidValue);
+    if (!p || !locate(p, &w) || (uint64_t)p + n > owner(p)->base + owner(p)->size) return fail(cudaErrorInvalidValue);
     @autoreleasepool {
         c2mStream* s = stream_of(st);
         bool any = false;
         for (c2mStream* t : ctx()->streams) any |= busy(t);
-        if (!any) { memset((char*)w.buf.contents + w.offset, v, n); return cudaSuccess; }
+        if (!any || ctx()->cpu_only) { memset((char*)w.buf.contents + w.offset, v, n); return cudaSuccess; }
         [blit(s) fillBuffer:w.buf range:NSMakeRange(w.offset, n) value:(uint8_t)v];
         recorded(s);
     }

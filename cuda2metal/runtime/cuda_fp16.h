@@ -63,6 +63,26 @@ inline float __low2float(__half2 a) { return (float)a.x; }
 inline float __high2float(__half2 a) { return (float)a.y; }
 inline __half __low2half(__half2 a) { return a.x; }
 inline __half __high2half(__half2 a) { return a.y; }
+inline __half2 __half2half2(__half a) { return __halves2half2(a, a); }
+#define C2M_PAIR(N, OP) inline __half N(__half a, __half b) { return a OP b; } inline __half2 N##2(__half2 a, __half2 b) { return __halves2half2(a.x OP b.x, a.y OP b.y); } inline __half2 operator OP(__half2 a, __half2 b) { return N##2(a, b); }
+C2M_PAIR(__hadd, +) C2M_PAIR(__hsub, -) C2M_PAIR(__hmul, *) C2M_PAIR(__hdiv, /)
+#undef C2M_PAIR
+inline __half __hfma(__half a, __half b, __half c) { return __half((double)(float)a * (double)(float)b + (double)(float)c); }     /* exact before the one rounding that matters */
+inline __half2 __hfma2(__half2 a, __half2 b, __half2 c) { return __halves2half2(__hfma(a.x, b.x, c.x), __hfma(a.y, b.y, c.y)); }
+inline __half __int2half_rn(int a) { return __half(a); }
+inline int __half2int_rn(__half a) { return (int)rintf((float)a); }
+inline __half __hneg(__half a) { return -a; }
+inline __half2 __hneg2(__half2 a) { return __halves2half2(-a.x, -a.y); }
+inline __half2 operator-(__half2 a) { return __hneg2(a); }
+inline __half __hmin(__half a, __half b) { return __half(fminf(a, b)); }
+inline __half __hmax(__half a, __half b) { return __half(fmaxf(a, b)); }
+inline __half2 __hmin2(__half2 a, __half2 b) { return __halves2half2(__hmin(a.x, b.x), __hmin(a.y, b.y)); }
+inline __half2 __hmax2(__half2 a, __half2 b) { return __halves2half2(__hmax(a.x, b.x), __hmax(a.y, b.y)); }
+#define C2M_HF(N, F) inline __half N(__half a) { return __half(F((float)a)); }
+C2M_HF(hsqrt, sqrtf) C2M_HF(hexp, expf) C2M_HF(hlog, logf) C2M_HF(hsin, sinf) C2M_HF(hcos, cosf) C2M_HF(hfloor, floorf) C2M_HF(hceil, ceilf) C2M_HF(habs, fabsf) C2M_HF(htanh, tanhf) C2M_HF(hrsqrt, 1 / sqrtf) C2M_HF(hrcp, 1 /)
+#undef C2M_HF
+inline bool __hisnan(__half a) { return (float)a != (float)a; }
+inline int __hisinf(__half a) { return std::isinf((float)a); }
 #endif
 #undef C2M_H
 template <> struct c2mChannel<__half> { static const int bits = 16, n = 1; static const cudaChannelFormatKind kind = cudaChannelFormatKindFloat; };

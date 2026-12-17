@@ -1,0 +1,98 @@
+/* cub/cub.cuh for macOS. Part of cuda2metal (MIT License).
+ * In kernels: BlockReduce, WarpReduce and BlockScan (the Metal side is in cuda2metal_device.h).
+ * From the host: DeviceReduce, DeviceScan, DeviceRadixSort, DeviceSelect and DeviceSegmentedReduce, on the CPU. */
+#pragma once
+#include <algorithm>
+#include <limits>
+#include <numeric>
+#include <vector>
+#include "../cuda_runtime.h"
+
+namespace cub {
+enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING, BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY, BLOCK_REDUCE_WARP_REDUCTIONS };
+enum BlockScanAlgorithm { BLOCK_SCAN_RAKING, BLOCK_SCAN_RAKING_MEMOIZE, BLOCK_SCAN_WARP_SCANS };
+struct Sum { template <class T> __host__ __device__ T operator()(const T& a, const T& b) const { return a + b; } };
+struct Max { template <class T> __host__ __device__ T operator()(const T& a, const T& b) const { return a < b ? b : a; } };
+struct Min { template <class T> __host__ __device__ T operator()(const T& a, const T& b) const { return b < a ? b : a; } };
+#ifdef C2M_PARSE
+template <class T, int X, BlockReduceAlgorithm A = BLOCK_REDUCE_RAKING, int Y = 1, int Z = 1> struct BlockReduce {
+    struct TempStorage { T v[X * Y * Z]; };
+    __device__ BlockReduce(TempStorage&); __device__ T Sum(T v); template <class Op> __device__ T Reduce(T v, Op op);
+};
+template <class T, int N = 32> struct WarpReduce { struct TempStorage { T v[N]; }; __device__ WarpReduce(TempStorage&); __device__ T Sum(T v); template <class Op> __device__ T Reduce(T v, Op op); };
+template <class T, int X, BlockScanAlgorithm A = BLOCK_SCAN_RAKING, int Y = 1, int Z = 1> struct BlockScan {
+    struct TempStorage { T v[X * Y * Z]; };
+    __device__ BlockScan(TempStorage&); __device__ void ExclusiveSum(T v, T& out); __device__ void InclusiveSum(T v, T& out);
+    template <class Op> __device__ void ExclusiveScan(T v, T& out, T start, Op op); template <class Op> __device__ void InclusiveScan(T v, T& out, Op op);
+};
+#elif defined(C2M_CHECK)
+namespace detail {
+inline int rank() { return threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z); }
+inline int count() { return blockDim.x * blockDim.y * blockDim.z; }
+}
+template <class T, int X, BlockReduceAlgorithm A = BLOCK_REDUCE_RAKING, int Y = 1, int Z = 1> struct BlockReduce {
+    struct TempStorage { T v[X * Y * Z]; };
+    TempStorage& t;
+    BlockReduce(TempStorage& s) : t(s) {}
+    template <class Op> T Reduce(T v, Op op) { t.v[detail::rank()] = v; __syncthreads(); if (!detail::rank()) for (int i = 1; i < detail::count(); ++i) v = op(v, t.v[i]); __syncthreads(); return v; }
+    T Sum(T v) { return Reduce(v, cub::Sum()); }
+};
+template <class T, int N = 32> struct WarpReduce {
+    struct TempStorage { T v[N]; };
+    WarpReduce(TempStorage&) {}
+    template <class Op> T Reduce(T v, Op op, C2M_SITE) { for (int d = 1; d < N; d <<= 1) { const T o = __shfl_down_sync(~0u, v, d, 32, f_, l_); if ((c2m::cpu::me->lane & (N - 1)) + d < N) v = op(v, o); } return v; }
+    T Sum(T v, C2M_SITE) { return Reduce(v, cub::Sum(), f_, l_); }
+};
+template <class T, int X, BlockScanAlgorithm A = BLOCK_SCAN_RAKING, int Y = 1, int Z = 1> struct BlockScan {
+    struct TempStorage { T v[X * Y * Z]; };
+    TempStorage& t;
+    BlockScan(TempStorage& s) : t(s) {}
+    template <class Op> void ExclusiveScan(T v, T& out, T start, Op op) { t.v[detail::rank()] = v; __syncthreads(); T r = start; for (int i = 0; i < detail::rank(); ++i) r = op(r, t.v[i]); __syncthreads(); out = r; }
+    template <class Op> void InclusiveScan(T v, T& out, Op op) { t.v[detail::rank()] = v; __syncthreads(); T r = t.v[0]; for (int i = 1; i <= detail::rank(); ++i) r = op(r, t.v[i]); __syncthreads(); out = r; }
+    void ExclusiveSum(T v, T& out) { ExclusiveScan(v, out, T(0), cub::Sum()); }
+    void InclusiveSum(T v, T& out) { InclusiveScan(v, out, cub::Sum()); }
+};
+#endif
+
+/* host functions: called once without memory to ask how much is needed, then again to do the work */
+#define C2M_CUB(BODY) { if (!temp) { bytes = 1; return cudaSuccess; } if (cudaError_t e = cudaDeviceSynchronize()) return e; BODY return cudaSuccess; }
+#define C2M_CUB_ARGS void *temp, size_t &bytes
+template <class T> __host__ typename std::remove_cv<typename std::remove_reference<decltype(*std::declval<T>())>::type>::type value_of(T);
+struct DeviceReduce {
+    template <class I, class O, class Op, class T> __host__ static cudaError_t Reduce(C2M_CUB_ARGS, I in, O out, int n, Op op, T start, cudaStream_t = 0) C2M_CUB(T r = start; for (int i = 0; i < n; ++i) r = op(r, (T)in[i]); *out = r;)
+    template <class I, class O> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(out))(); for (int i = 0; i < n; ++i) r = r + in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t Min(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::max(); for (int i = 0; i < n; ++i) if (in[i] < r) r = in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t Max(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::lowest(); for (int i = 0; i < n; ++i) if (r < in[i]) r = in[i]; *out = r;)
+};
+struct DeviceScan {
+    template <class I, class O, class Op, class T> __host__ static cudaError_t ExclusiveScan(C2M_CUB_ARGS, I in, O out, Op op, T start, int n, cudaStream_t = 0) C2M_CUB(T r = start; for (int i = 0; i < n; ++i) { const T v = in[i]; out[i] = r; r = op(r, v); })
+    template <class I, class O, class Op> __host__ static cudaError_t InclusiveScan(C2M_CUB_ARGS, I in, O out, Op op, int n, cudaStream_t = 0) C2M_CUB(auto r = value_type(in[0]); for (int i = 0; i < n; ++i) { if (i) r = op(r, value_type(in[i])); out[i] = r; })
+    template <class I, class O> __host__ static cudaError_t ExclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { const auto v = in[i]; out[i] = r; r = r + v; })
+    template <class I, class O> __host__ static cudaError_t InclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { r = r + in[i]; out[i] = r; })
+private:
+    template <class T> __host__ static T value_type(const T& v) { return v; }
+};
+struct DeviceRadixSort {
+    template <class K> __host__ static cudaError_t SortKeys(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n);)
+    template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n, std::greater<K>());)
+    template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(pairs(ki, ko, vi, vo, n, [=](int a, int b) { return ki[a] < ki[b]; });)
+    template <class K, class V> __host__ static cudaError_t SortPairsDescending(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(pairs(ki, ko, vi, vo, n, [=](int a, int b) { return ki[b] < ki[a]; });)
+private:
+    template <class K, class V, class F> __host__ static void pairs(const K* ki, K* ko, const V* vi, V* vo, int n, F less) {
+        std::vector<int> at(n); std::iota(at.begin(), at.end(), 0); std::stable_sort(at.begin(), at.end(), less);
+        std::vector<K> k(n); std::vector<V> v(n); for (int i = 0; i < n; ++i) { k[i] = ki[at[i]]; v[i] = vi[at[i]]; }
+        std::copy(k.begin(), k.end(), ko); std::copy(v.begin(), v.end(), vo);
+    }
+};
+struct DeviceSelect {
+    template <class I, class F, class O, class N> __host__ static cudaError_t Flagged(C2M_CUB_ARGS, I in, F flags, O out, N* count, int n, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++i) if (flags[i]) out[k++] = in[i]; *count = k;)
+    template <class I, class O, class N, class P> __host__ static cudaError_t If(C2M_CUB_ARGS, I in, O out, N* count, int n, P keep, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++i) if (keep(in[i])) out[k++] = in[i]; *count = k;)
+};
+struct DeviceSegmentedReduce {
+    template <class I, class O, class A, class B> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, A first, B last, cudaStream_t = 0) C2M_CUB(for (int s = 0; s < n; ++s) { auto r = decltype(value_of(out))(); for (auto i = first[s]; i < last[s]; ++i) r = r + in[i]; out[s] = r; })
+    template <class I, class O, class A, class B> __host__ static cudaError_t Min(C2M_CUB_ARGS, I in, O out, int n, A first, B last, cudaStream_t = 0) C2M_CUB(for (int s = 0; s < n; ++s) { auto r = std::numeric_limits<decltype(value_of(out))>::max(); for (auto i = first[s]; i < last[s]; ++i) if (in[i] < r) r = in[i]; out[s] = r; })
+    template <class I, class O, class A, class B> __host__ static cudaError_t Max(C2M_CUB_ARGS, I in, O out, int n, A first, B last, cudaStream_t = 0) C2M_CUB(for (int s = 0; s < n; ++s) { auto r = std::numeric_limits<decltype(value_of(out))>::lowest(); for (auto i = first[s]; i < last[s]; ++i) if (r < in[i]) r = in[i]; out[s] = r; })
+};
+#undef C2M_CUB
+#undef C2M_CUB_ARGS
+}

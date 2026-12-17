@@ -7,10 +7,10 @@ How CUDA's ideas map to Metal, where the two behave differently, and what to do 
 1. `cuda2metal scan my_project/` tells you what you are in for.
 2. `cuda2metal port my_project/ -o out/` writes the port. Read `out/PORTING.md`.
 3. Fix what it lists under "Needs a person".
-4. Compare results with the CUDA version on the same input before you change anything else.
-5. Then make it idiomatic and fast, one kernel at a time, comparing as you go.
+4. `make -C out check ARGS="..."` runs every kernel on the CPU as well, from the original source, and compares.
+5. Then make it idiomatic and fast, one kernel at a time, running `make check` as you go.
 
-Step 4 is the one people skip. Save the CUDA version's outputs to files first, while you still have the NVIDIA machine.
+If you still have an NVIDIA machine, save the CUDA version's outputs to files too. `make check` tells you that the Metal code does what the CUDA source says, not that the CUDA program was right.
 
 ## The same thing under another name
 
@@ -60,24 +60,37 @@ Step 4 is the one people skip. Save the CUDA version's outputs to files first, w
 
 **Shared memory is 32 KB, not 48 or more,** and the limit on threads per block drops below 1024 for kernels that use many registers. The runtime rebuilds the kernel for the block size you ask for and tells you if it cannot.
 
-**Memory is one pool.** The CPU and GPU share it, so a `cudaMemcpy` is an ordinary copy and often unnecessary. Once the port works, replace copy-in, compute, copy-out with `cudaMallocManaged` or with an `MTLBuffer` you fill in place.
+**A kernel that never ends can freeze the Mac.** The same GPU draws the screen, and macOS does not reliably stop a runaway kernel. Typical causes: a loop that waits for another thread, a lock, a wrong exit condition. `run` and `check` count loop steps and stop in time; a plain port does not, unless you use `--guard`. Try new kernels with `check`, and small grids, first.
 
-**Pointers inside memory.** Pointers from `cudaMalloc` are real GPU addresses and can be stored anywhere, including in other GPU memory. Pointers from `cudaMallocManaged` are CPU addresses. They are converted when they are kernel arguments, also inside a struct passed by value, but not when they sit in memory a kernel reads.
+**Every thread has to reach every barrier.** CUDA lets the rest of a block carry on when some threads have returned. Metal expects all of them, and may wait for ever. Instead of `if (i >= n) return;` before a `__syncthreads()`, keep the thread and skip its work. C2M011 points at such kernels, and `check` refuses to send one to the GPU if it really happens.
+
+**Do not build locks.** Threads of a SIMD group run in step. If one holds a lock while its neighbours spin on it, the compiler may have arranged things so that it can never let go. This is also why there is no emulation of 64-bit compare-and-swap here: the attempt froze the test machine.
+
+**Memory is one pool.** Memory from `cudaMalloc`, `cudaMallocManaged` and `cudaMallocHost` can be used by the CPU and the GPU through the same pointer. A `cudaMemcpy` is an ordinary copy and often unnecessary: once the port works, write into the buffer directly. Wait for the GPU (`cudaDeviceSynchronize`) before touching memory that a kernel is using. Memory you allocated yourself and passed to `cudaHostRegister` has two addresses: your own, for the CPU, and the one from `cudaHostGetDevicePointer`, which works on both sides. Store the second one if a kernel has to follow it from inside a struct.
 
 ## Libraries
 
-cuda2metal does not translate library calls. The nearest thing on a Mac:
+These headers are included and work without changes to your code:
+
+| CUDA | Here |
+|---|---|
+| cuBLAS (`cublas_v2.h`) | vector, matrix and batched routines in all four types, and mixed-precision `cublasGemmEx`, on Apple's Accelerate |
+| cuFFT (`cufft.h`) | any size, 1 to 3 dimensions, batches and strides, single and double |
+| cuRAND (`curand.h`, `curand_kernel.h`) | uniform and normal numbers on the host and in kernels. Not NVIDIA's sequences |
+| Thrust | vectors, the usual iterators, and about 50 algorithms: sorting, scans, reductions, copying, searching. Not the set operations (`set_union`...), `merge_by_key`, `tabulate` or `binary_search` |
+| CUB | in kernels `BlockReduce`, `WarpReduce` and `BlockScan`; from the host `DeviceReduce`, `DeviceScan`, `DeviceRadixSort`, `DeviceSelect`, `DeviceSegmentedReduce` |
+| cooperative groups | blocks, tiles up to 32, reductions and scans. No barrier across the grid |
+
+Everything called from the host runs on the CPU, after waiting for the GPU, on the same memory. That is right for correctness and often fast enough. If a profile says otherwise, or the library is not in the list, this is the nearest thing on a Mac:
 
 | CUDA | Closest on Apple platforms |
 |---|---|
-| cuBLAS | `MPSMatrixMultiplication`, MPSGraph, or Accelerate's BLAS on the CPU, which needs no copy |
-| cuFFT | MPSGraph's Fourier transform operations, or vDSP on the CPU |
-| cuRAND | `MPSMatrixRandom`, or a small generator in the kernel |
+| cuBLAS, cuBLASLt | `MPSMatrixMultiplication`, MPSGraph |
+| cuFFT | MPSGraph's Fourier transform operations |
 | cuSOLVER | `MPSMatrixDecompositionLU` and `...Cholesky`, or LAPACK in Accelerate |
 | cuSPARSE | Accelerate's sparse solvers, on the CPU |
 | cuDNN | MPSGraph, MLX, Core ML |
 | NPP | Metal Performance Shaders image filters, vImage |
-| Thrust, CUB | no equivalent. Reductions and prefix sums are short: see [tests/programs/algorithms.cu](../tests/programs/algorithms.cu) |
 | OptiX | Metal's ray tracing API |
 | NCCL, GPUDirect | none: a Mac has one GPU |
 
@@ -117,6 +130,9 @@ Measure with `cudaEventElapsedTime`, which reads the GPU's own clock, or with Xc
 
 ## Checking the result
 
+- `make check` compares each kernel's first 5 launches (`C2M_CHECK_LAUNCHES`) with its original source running on the CPU. Integers must be equal; floats may differ by a thousandth of their value before it complains, and the report shows the largest difference. Kernels that read textures are skipped.
+- A kernel whose result depends on which thread comes first differs without being wrong. If that surprises you, you may have found a race in the original: the first run of this tool on its own tests did.
+- Programs that branch on a rounded number differ in a few places. The ray tracer in `examples` shows 327 visibly different pixels of 819,200 between CPU and GPU. Compiled for the CPU twice with different rounding, it differs from itself in 315. The same average brightness and a similar count say the port is right; thousands of wrong values would not.
 - Set `C2M_TRACE=1` to see every kernel built and launched.
 - Set `MTL_SHADER_VALIDATION=1` to have Metal catch reads and writes outside buffers.
 - Check `cudaGetLastError()` after launches: a launch that fails leaves memory unchanged, and zeros can look like a result.

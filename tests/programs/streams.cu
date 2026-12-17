@@ -5,6 +5,8 @@ __global__ void step(int* a, int mul, int add, int n) { int i = blockIdx.x * blo
 __global__ void slow(int* a, int rounds) { int v = a[threadIdx.x]; for (int i = 0; i < rounds; ++i) v = v * 1664525 + 1013904223; a[threadIdx.x] = v; }
 struct Work { int* data; int n; };
 __global__ void by_struct(Work w) { int i = threadIdx.x; if (i < w.n) w.data[i] += 1000; }
+struct Link { int value; Link* next; };
+__global__ void follow(Link* head) { for (Link* p = head; p; p = p->next) p->value *= 2; }
 static int g_called = 0;
 static void on_host(void* p) { g_called += *(int*)p; }
 int main() {
@@ -27,7 +29,7 @@ int main() {
     h = to_cpu(a, n); CHECK(h[0] == want && h[n - 1] == want, "three streams: %d, expected %d", h[0], want);
     // timing and queries
     cudaEvent_t t0, t1; OK(cudaEventCreate(&t0)); OK(cudaEventCreate(&t1)); int* b = gpu<int>(256);
-    OK(cudaEventRecord(t0)); slow<<<1, 256>>>(b, 3000000); OK(cudaEventRecord(t1));
+    OK(cudaEventRecord(t0)); slow<<<1, 256>>>(b, 1000000); OK(cudaEventRecord(t1));
     CHECK(cudaEventQuery(t1) == cudaErrorNotReady || cudaEventQuery(t1) == cudaSuccess, "event query");
     OK(cudaEventSynchronize(t1)); float ms = -1; OK(cudaEventElapsedTime(&ms, t0, t1)); CHECK(ms > 0.05f && ms < 5000, "measured %g ms", ms);
     OK(cudaStreamSynchronize(s1)); OK(cudaStreamQuery(s1));
@@ -44,6 +46,18 @@ int main() {
     int* m; OK(cudaMallocManaged(&m, n * sizeof(int))); for (int i = 0; i < n; ++i) m[i] = i;
     step<<<10, 100>>>(m, 1, 5, n); OK(cudaDeviceSynchronize()); CHECK(m[7] == 12, "managed memory %d", m[7]);
     Work w = {m, 64}; by_struct<<<1, 128>>>(w); OK(cudaDeviceSynchronize()); CHECK(m[7] == 1012 && m[64] == 69, "managed pointer in a struct: %d %d", m[7], m[64]);
+    // one address for both sides: a list built by the CPU in managed and pinned memory, changed by the GPU, read by the CPU
+    Link *l1, *l2, *l3; OK(cudaMallocManaged(&l1, sizeof(Link))); OK(cudaMallocHost(&l2, 3 * sizeof(Link))); OK(cudaMalloc(&l3, sizeof(Link)));
+    l1->value = 1; l1->next = l2 + 2; l2[2].value = 2; l2[2].next = l3; l3->value = 3; l3->next = nullptr;
+    follow<<<1, 1>>>(l1); OK(cudaDeviceSynchronize()); int total = 0; for (Link* p = l1; p; p = p->next) total = total * 10 + p->value; CHECK(total == 246, "list through managed, pinned and device memory: %d", total);
+    OK(cudaFree(l1)); OK(cudaFreeHost(l2)); OK(cudaFree(l3));
+    for (int i = 0; i < 300; ++i) { char* t; OK(cudaMalloc(&t, 1 + i * 997)); t[i * 997] = 7; OK(cudaMemset(t, 1, 1)); CHECK(t[0] == 1, "allocation %d", i); OK(cudaFree(t)); }   // addresses get reused
+    std::vector<int> mine(5000, 4); OK(cudaHostRegister(mine.data(), mine.size() * 4, 0)); step<<<10, 100>>>(mine.data(), 2, 1, n); OK(cudaDeviceSynchronize()); CHECK(mine[999] == 9 && mine[1000] == 4, "registered memory %d %d", mine[999], mine[1000]); OK(cudaHostUnregister(mine.data()));
+    // registered memory through its GPU address; what lies next to it is not touched
+    std::vector<int> ours(5000, 4); int* view = nullptr; OK(cudaHostRegister(ours.data() + 100, 1000 * 4, cudaHostRegisterMapped)); OK(cudaHostGetDevicePointer((void**)&view, ours.data() + 100, 0));
+    step<<<10, 100>>>(view, 2, 1, 1000); OK(cudaDeviceSynchronize()); CHECK(ours[99] == 4 && ours[100] == 9 && ours[1099] == 9 && ours[1100] == 4, "registered memory through its GPU address %d %d %d %d", ours[99], ours[100], ours[1099], ours[1100]);
+    OK(cudaHostUnregister(ours.data() + 100)); CHECK(cudaHostUnregister(ours.data() + 100) == cudaErrorInvalidValue, "unregistered twice"); cudaGetLastError();
+    CHECK(cudaMemset(c, 0, n * sizeof(int) + 1) == cudaErrorInvalidValue, "a memset past the end was accepted"); cudaGetLastError();
     int arg = 3; OK(cudaLaunchHostFunc(s1, on_host, &arg)); OK(cudaStreamSynchronize(s1)); CHECK(g_called == 3, "host function");
     // mistakes are reported, not ignored
     int on_stack[4]; step<<<1, 4>>>(on_stack, 1, 1, 4); CHECK(cudaGetLastError() == cudaErrorIllegalAddress, "a CPU pointer was accepted"); CHECK(cudaGetLastError() == cudaSuccess, "the error was not cleared");

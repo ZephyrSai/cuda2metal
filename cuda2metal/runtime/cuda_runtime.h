@@ -5,9 +5,9 @@
  * c2m_runtime.mm, which is plain Objective-C++ on top of Metal. Copy both files into your project and edit
  * them freely: nothing here depends on the translator.
  *
- * Pointers: cudaMalloc returns a GPU address, as on NVIDIA hardware. Do not dereference it on the CPU.
- * Because it is a real GPU address it can be stored in structs and in GPU memory. cudaMallocManaged and
- * cudaMallocHost return CPU addresses that may also be passed to kernels as arguments. */
+ * Pointers: everything cudaMalloc, cudaMallocManaged and cudaMallocHost return is valid on the CPU and on the GPU,
+ * at the same address, also when stored in structs or in memory that kernels read. Wait for the GPU
+ * (cudaDeviceSynchronize) before touching memory a kernel is working on. */
 #pragma once
 #include <float.h>
 #include <limits.h>
@@ -31,7 +31,11 @@
 #define __host__
 #define __device__
 #define __global__
+#ifdef C2M_CHECK
+#define __shared__ static thread_local /* the checker runs one block at a time on each CPU thread */
+#else
 #define __shared__
+#endif
 #define __constant__
 #define __managed__
 #define __launch_bounds__(...)
@@ -46,6 +50,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 typedef unsigned int uint;      /* Linux C headers define these */
 typedef unsigned long ulong;
@@ -344,7 +349,7 @@ struct launch {
 
 /* one kernel argument: a pointer (bound as a buffer), a file-scope __constant__/__device__ variable, or plain bytes */
 struct arg {
-    enum kind_t { pointer, symbol, bytes } kind;
+    enum kind_t { pointer, symbol, bytes, runaway } kind;
     const void* p;
     size_t size;
     const unsigned* pointer_fields; /* byte offsets of pointers inside a struct passed by value */
@@ -357,6 +362,26 @@ template <class T> arg make_arg(const T& v) {
 inline arg make_arg(const arg& a) { return a; }
 template <unsigned N, class T> arg with_pointers(const T& v, const unsigned (&fields)[N]) { return {arg::bytes, (const void*)&v, sizeof(T), fields, N}; }
 template <class T> arg symbol(T& v) { return {arg::symbol, (const void*)&v, sizeof(T), nullptr, 0}; }
+
+/* more arguments than Metal has buffers: all of them in one block of memory, laid out like a C struct */
+struct packed { std::vector<char> bytes; std::vector<unsigned> pointers; };
+template <class... A> packed pack(const A&... args) {
+    packed p;
+    size_t widest = 8;
+    auto add = [&](const void* v, size_t size, size_t align, bool pointer) {
+        const size_t at = (p.bytes.size() + align - 1) / align * align;
+        if (align > widest) widest = align;
+        p.bytes.resize(at + size);
+        memcpy(&p.bytes[at], v, size);
+        if (pointer) p.pointers.push_back((unsigned)at);
+    };
+    (add((const void*)&args, sizeof(A), alignof(A), std::is_pointer<A>::value), ...);
+    p.bytes.resize((p.bytes.size() + widest - 1) / widest * widest);
+    return p;
+}
+inline arg make_arg(const packed& p) { return {arg::bytes, p.bytes.data(), p.bytes.size(), p.pointers.data(), (unsigned)p.pointers.size()}; }
+/* where a kernel built in safe mode reports that it had to be stopped */
+inline arg runaway() { return {arg::runaway, nullptr, 0, nullptr, 0}; }
 
 /* looks up <library>.metallib or <library>.metal once, then binds arguments to buffer(0), buffer(1)... in order */
 class kernel {
@@ -394,6 +419,10 @@ inline std::string variant(const char* base, std::initializer_list<std::string> 
 
 cudaError_t symbol_copy(const void* symbol, size_t symbol_size, size_t offset, const void* src, void* dst, size_t n);
 void* symbol_address(const void* symbol, size_t symbol_size);
+/* for tools: every allocation, and raising an error as a failed launch would */
+void visit_memory(void (*f)(void* context, void* p, size_t size), void* context);
+bool cpu_sees_everything();
+void report_error(cudaError_t e);
 /* the id<MTLBuffer> behind a CUDA pointer, as an unretained void*, for mixing in your own Metal code */
 void* metal_buffer(const void* pointer, size_t* offset);
 
@@ -436,4 +465,7 @@ inline float __uint_as_float(unsigned int x) { float r; memcpy(&r, &x, 4); retur
 inline float __int_as_float(int x) { float r; memcpy(&r, &x, 4); return r; }
 inline unsigned int __float_as_uint(float x) { unsigned int r; memcpy(&r, &x, 4); return r; }
 inline int __float_as_int(float x) { int r; memcpy(&r, &x, 4); return r; }
+#endif
+#ifdef C2M_CHECK
+#include "c2m_cpu.h"
 #endif

@@ -512,6 +512,7 @@ inline f64 hypot(f64 x, f64 y) {
     return a * sqrt(fma(r, r, f64(1)));
 }
 inline f64 rsqrt(f64 x) { return f64(1) / sqrt(x); }
+inline f64 exp10(f64 x) { return pow(f64(10), x); }
 inline int __double2int_rz(f64 x) { return int(x); }
 inline int __double2int_rn(f64 x) { return int(rint(x)); }
 inline int __double2int_rd(f64 x) { return int(floor(x)); }
