@@ -21,6 +21,7 @@ rint rotate round rsqrt saturate select sign signbit sin sincos sinh sinpi smoot
 BUILTIN_ATTR = {"threadIdx": "uint3 threadIdx [[thread_position_in_threadgroup]]", "blockIdx": "uint3 blockIdx [[threadgroup_position_in_grid]]",
                 "blockDim": "uint3 blockDim [[threads_per_threadgroup]]", "gridDim": "uint3 gridDim [[threadgroups_per_grid]]",
                 "simdLane": "uint simdLane [[thread_index_in_simdgroup]]"}
+EXTRA = {"guard": "thread c2m::guard& c2m_guard", "votes": "threadgroup atomic_uint* votes"}
 BUILTIN_ORDER = list(BUILTIN_VARS) + ["simdLane"]
 
 
@@ -28,6 +29,7 @@ def compat_names():
     """functions that cuda2metal_device.h already defines"""
     with open(os.path.join(HERE, "runtime", "cuda2metal_device.h")) as f:
         text = f.read()
+    text = re.sub(r"^namespace \w+ \{\n.*?^\}", "", text, flags=re.S | re.M)         # names inside a namespace do not clash
     names = set(re.findall(r"\binline \w+ (\w+)\(", text)) | set(re.findall(r"C2M_F[12]\((\w+),", text)) | set(re.findall(r"#define (__?\w+|atomic\w+|printf|memcpy|memset)\(", text))
     return names | {"atomicAdd", "atomicMin", "atomicMax", "atomicCAS"}
 
@@ -317,11 +319,13 @@ class MetalUnit(Unit):
 
     # ---------------------------------------------------------------- hidden parameters
     def hidden_sorted(self, v):
-        order = {"builtin": 0, "global": 1, "shared": 2}
-        return sorted(v.hidden, key=lambda h: (order[h[0]], BUILTIN_ORDER.index(h[1]) if h[0] == "builtin" else self.order(*h[1])))
+        order = {"builtin": 0, "global": 1, "shared": 2, "extra": 3}
+        return sorted(v.hidden, key=lambda h: (order[h[0]], BUILTIN_ORDER.index(h[1]) if h[0] == "builtin" else (h[1],) if h[0] == "extra" else self.order(*h[1])))
 
     def hidden_name(self, h):
-        if h[0] == "builtin":
+        if h == ("extra", "guard"):
+            return "c2m_guard"
+        if h[0] in ("builtin", "extra"):
             return h[1]
         n = self.unique.get(h[1]) or self.globals[h[1]].name
         return self.safe(n)
@@ -329,6 +333,8 @@ class MetalUnit(Unit):
     def hidden_param(self, h):
         if h[0] == "builtin":
             return BUILTIN_ATTR[h[1]].split(" [[")[0]
+        if h[0] == "extra":
+            return EXTRA[h[1]]
         c = self.globals[h[1]]
         return self.declare(c, "threadgroup" if h[0] == "shared" else self.global_space(c), name=self.hidden_name(h))
 
@@ -527,8 +533,6 @@ class MetalUnit(Unit):
                     params.append("%s%s%s%s" % (pre, mname, slot, tail))
                 else:
                     params.append("%s %s%s" % (pre, mname, slot))
-                if param_levels(p) > 1:
-                    self.diags.add("C2M114", self.where(f, s), "argument %s of %s" % (name, v.fn.name), v.fn.name)
                 info.append((i, name, "buffer", p.type.spelling))
             else:
                 ty = self.render(f, s, p.location[1] if p.name else p.end[1]).strip()
@@ -541,8 +545,14 @@ class MetalUnit(Unit):
                 info.append((i, name, "value", p.type.spelling))
         n = len(c.args)
         hs = self.hidden_sorted(v)
+        extra = sum(1 for h in hs if h[0] == "global" or h == ("extra", "guard"))
+        v.packed = n + extra > 31
+        pack = ""
+        if v.packed:
+            params, prologue, pack = self.pack_arguments(v, c, params, prologue)
+            n = 1
         v.symbols = []
-        dynamic = []
+        dynamic, late = [], []
         for h in hs:
             if h[0] == "global":
                 g = self.globals[h[1]]
@@ -561,10 +571,22 @@ class MetalUnit(Unit):
                         dynamic.append(self.hidden_name(h))
                 else:
                     prologue.insert(0, self.declare(g, "threadgroup", ref=False, name=self.hidden_name(h)) + ";")
+            elif h == ("extra", "guard"):
+                params.append("device atomic_uint* runaway [[buffer(%d)]]" % n)
+                n += 1
+                if self.has_barrier(c):             # all threads of a block have to leave together
+                    late.append("uint c2m_index [[thread_index_in_threadgroup]]")
+                    prologue.insert(0, "threadgroup uint c2m_stopped;")
+                    prologue.insert(1, "c2m::guard c2m_guard = {runaway, 0, 0}; if (c2m_guard.stopped(c2m_stopped, c2m_index)) return;")
+                else:
+                    prologue.insert(0, "c2m::guard c2m_guard = {runaway, 0, 0}; if (c2m_guard.tripped()) return;")
+            elif h == ("extra", "votes"):
+                prologue.insert(0, "threadgroup atomic_uint votes[1];")
         v.dynamic = bool(dynamic)
         for h in hs:
             if h[0] == "builtin":
                 params.append(BUILTIN_ATTR[h[1]])
+        params += late
         if n > 31:
             self.diags.add("C2M110", self.where(f, c.start[1]), "%s binds %d buffers" % (v.fn.name, n), v.fn.name)
         body = [k for k in c.kids if k.kind == "CompoundStmt"][0]
@@ -582,7 +604,7 @@ class MetalUnit(Unit):
                     break
             head = self.render(f, ps, end) + "\n"
         name = self.kernel_name(v.fn)
-        out = "%skernel void %s(\n    %s)\n{" % (head, name, ",\n    ".join(params))
+        out = pack + "%skernel void %s(\n    %s)\n{" % (head, name, ",\n    ".join(params))
         self.drop_untaken(v, pattern, e)
         text = self.render(f, body.start[1] + 1, body.end[1], e)
         out += "".join("\n    " + p for p in prologue) + text
@@ -637,6 +659,28 @@ class MetalUnit(Unit):
             return ""
         return "\n// the host code was compiled with these sizes\n" + "".join("static_assert(sizeof(%s) == %d, \"%s has a different layout on the host\");\n" % (n, s, n) for n, s in sorted(out.items()))
 
+    def pack_arguments(self, v, c, params, prologue):
+        """Metal binds 31 buffers at most: with more, all arguments travel in one struct"""
+        name = self.kernel_name(v.fn) + "_arguments"
+        fields, locals_, size, widest = [], [], 0, 8
+        for p, text in zip(c.args, params):
+            decl = re.sub(r" ?\[\[buffer\(\d+\)\]\]", "", text)
+            m = re.match(r"constant (.*)& (\w+)$", decl, re.S)
+            ptr = p.type.is_pointer or p.type.is_array
+            a, b = (8, 8) if ptr else (p.type.align, p.type.size)
+            size = (size + a - 1) // a * a + b
+            widest = max(widest, a)
+            if m:
+                fields.append("%s %s;" % (m.group(1), m.group(2)))
+                locals_.append("%s = arguments.%s;" % (decl, m.group(2)))
+            else:
+                fields.append(decl + ";")
+                field = self.safe(p.name or "arg")
+                locals_.append("%s = arguments.%s;" % (decl, field))
+        size = (size + widest - 1) // widest * widest
+        struct_ = "struct %s {\n    %s\n};\nstatic_assert(sizeof(%s) == %d, \"the host packs these arguments in the same way\");\n" % (name, "\n    ".join(fields), name, size)
+        return ["constant %s& arguments [[buffer(0)]]" % name], locals_ + prologue, struct_
+
     def name_kernels(self):
         """two kernels can share a name in C++; a Metal library needs them apart"""
         self._kernel_names, used = {}, {}
@@ -655,7 +699,7 @@ class MetalUnit(Unit):
     def record_text(self, it):
         src = self.src(it.file)
         e = Edits()
-        skip = []
+        skip, bases = [], []
 
         def visit(c):
             for k in c.kids:
@@ -680,7 +724,7 @@ class MetalUnit(Unit):
                 elif k.kind in RECORDS:
                     visit(k)
                 elif k.kind == "C++ base class specifier":
-                    self.diags.add("C2M102", self.where(it.file, s), "%s has a base class" % it.name)
+                    bases.append((c, k))
         for c in it.cursors:
             if c.kind in RECORDS:
                 visit(c)
@@ -690,7 +734,10 @@ class MetalUnit(Unit):
                     self._place(e, it.file, src.next(eq.end).start, it.end - 1, [None] * 4)
                 else:
                     self._place(e, it.file, src.next(it.start).end, c.location[1], [None] * 4)
+        self._flatten(it, bases, e)
         for c in it.cursors:
+            if any(k.kind == "CXXMethod" and k.is_virtual for k in c.kids):
+                self.diags.add("C2M102", self.where(it.file, it.start), "%s has virtual functions" % it.name)
             if c.kind == "TypedefDecl" and levels_of(c.type) and any(k.kind in RECORDS for k in it.cursors):
                 star = next((t for t in src.between(max(k.end[1] for k in it.cursors if k.kind in RECORDS), c.location[1]) if t.text == "*"), None)
                 if star and sum(1 for k in it.cursors if k.kind == "TypedefDecl") == 1:
@@ -711,6 +758,29 @@ class MetalUnit(Unit):
             e.items = [x for x in e.items if not (s <= x[0] and x[1] <= t)]
             e.replace(b, t, "")
         return self.render(it.file, it.start, it.end, e)
+
+    def _flatten(self, it, bases, e):
+        """Metal has no derived classes: copy the members of simple bases into the class"""
+        src = self.src(it.file)
+        done = set()
+        for c, k in bases:
+            t = k.type.canonical
+            d = t.decl if t.decl.definition.null else t.decl.definition
+            base = self.item_at(d.location[:2]) if self.is_project(d.location[0]) else None
+            text = self.src(it.file).text[k.start[1]:k.end[1]]
+            fn = [self.functions.get((x if x.definition.null else x.definition).location[:2]) for x in d.kids if x.kind == "CXXConstructor"]
+            simple = base is not None and t.is_record and d.kind in ("StructDecl", "ClassDecl") and c.kind in ("StructDecl", "ClassDecl") and "virtual" not in text and not any(f and f.variants for f in fn)
+            if not simple:
+                self.diags.add("C2M102", self.where(it.file, k.start[1]), "%s derives from %s" % (it.name, t.spelling))
+                continue
+            brace = src.next(k.end[1], "{")
+            if c.location[:2] not in done:
+                done.add(c.location[:2])
+                colon = src.next(c.location[1], ":")
+                e.replace(colon.start, brace.start, "")
+            body = self.record_text(base)
+            inner = body[body.index("{") + 1:body.rindex("}")].strip()
+            e.insert(brace.end, "\n    // from %s\n    %s%s%s\n    // end of %s\n   " % (base.name, "public:\n    " if c.kind == "ClassDecl" else "", inner, "\n    private:" if c.kind == "ClassDecl" else "", base.name))
 
     def _shared_ctor(self, it, c, e):
         """a class with constructors needs an extra empty one to be declared in threadgroup memory"""
@@ -867,7 +937,7 @@ class MetalUnit(Unit):
             elif it.kind == "using" and it.cursors[0].kind != "UsingDeclaration":
                 t = self.src(it.file).text[it.start:it.end]
                 names = re.findall(r"\w+", t)
-                if names and any(names[-1] in p[0].ns for p in pieces) and "std" not in names:
+                if names and (any(names[-1] in p[0].ns for p in pieces) or {"cooperative_groups", "cub"} & set(names)) and "std" not in names:
                     pieces.append((it, "using", self.render(it.file, it.start, it.end)))
         for v in self.reached:
             for code, where, detail in v.diags:
@@ -934,6 +1004,13 @@ class MetalUnit(Unit):
                 self.diags.add("C2M001", self.where(v.fn.file, v.samples[0].start[1]), v.fn.name)
             if "warp" in v.flags and v.fn.kernel:
                 self.diags.add("C2M006", self.where(v.fn.file, v.samples[0].start[1]), v.fn.name, v.fn.name)
+            if v.fn.kernel:
+                c = v.samples[0]
+                waits = [x.start[1] for x in c.walk() if x.kind == "CallExpr" and self.has_barrier(x)]
+                for x in c.walk():
+                    if waits and x.kind == "ReturnStmt" and x.start[1] < max(waits):
+                        self.diags.add("C2M011", self.where(x.start[0], x.start[1]), v.fn.name, v.fn.name)
+                        break
             if "clock" in v.flags:
                 self.diags.add("C2M008", self.where(v.fn.file, v.samples[0].start[1]), v.fn.name)
             if v.fn.kernel and any(h[0] == "global" for h in v.hidden):
@@ -942,7 +1019,9 @@ class MetalUnit(Unit):
                 self.diags.add("C2M005", self.where(v.fn.file, v.samples[0].start[1]), "%s is now %s" % (v.fn.name, self.renamed(v.samples[0])))
         if any(self.vec_ops.values()):
             self.diags.add("C2M009", (self.path, 1), "%d operators" % sum(1 for x in self.vec_ops.values() if x))
-        head = "// Metal version of %s, written by cuda2metal. Yours to edit.\n#include \"cuda2metal_device.h\"\n" % os.path.basename(self.path)
+        steps = next((a.split("=")[1] for a in self.args if a.startswith("-DC2M_MAX_STEPS=")), None)
+        limit = "#define C2M_MAX_STEPS %s\n" % steps if steps and self.guard else ""
+        head = "// Metal version of %s, written by cuda2metal. Yours to edit.\n%s#include \"cuda2metal_device.h\"\n" % (os.path.basename(self.path), limit)
         if doubles:
             head += "#include \"cuda2metal_double.h\"\n"
         self.uses_double = doubles

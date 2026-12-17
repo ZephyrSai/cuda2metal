@@ -9,19 +9,17 @@ The kernel is written out as far as possible, but will not compile until this is
 | Code | What | Why | What to do |
 |---|---|---|---|
 | C2M101 | goto | Metal has no goto. | Restructure with a flag, a loop and break, or a helper function with early returns. |
-| C2M102 | virtual functions or inheritance | Metal has no derived classes and no virtual calls. | Make the base a member, and replace virtual calls with a switch on a type tag or with templates. |
+| C2M102 | virtual functions, or a base class that cannot be copied in | Metal has no derived classes. Members of simple base classes are copied into the class. That does not work for virtual functions, template bases, or bases whose constructors are used. | Make the base a member, and replace virtual calls with a switch on a type tag or with templates. |
 | C2M103 | pointer used for two memory spaces | One variable is given pointers to different kinds of memory, for example threadgroup in one branch and device in another. A Metal pointer has exactly one. | Split the variable, or move the code after the branch into a function and call it from each side. |
 | C2M104 | result of a 64-bit atomic | Metal's 64-bit atomics are limited to min and max. Adding works (as two 32-bit adds) when the old value is not used. | Drop the use of the returned value, or split the counter into per-block 32-bit counters. |
 | C2M105 | memory allocation inside a kernel | Metal cannot allocate memory in a shader. | Allocate a pool on the host and hand out offsets with atomicAdd. |
 | C2M106 | inline assembly | PTX assembly has no Metal equivalent. | Write the operation in C++; most bit tricks have a function in cuda2metal_device.h. |
-| C2M107 | recursive kernel launch or cooperative groups | Metal kernels cannot launch kernels, and there is no grid-wide barrier. | Split the kernel at each grid.sync() and launch the pieces from the host. |
+| C2M107 | recursive kernel launch or cooperative groups | Metal kernels cannot launch kernels, and there is no barrier across the whole grid. Blocks and tiles of cooperative groups work. | Split the kernel at each grid.sync() and launch the pieces from the host. |
 | C2M108 | library call in device code | The function comes from a library that has no Metal version here. | See the library table in docs/porting-guide.md. |
 | C2M109 | static variable inside a function | Metal has no function-scope static variables. | Make it const, or pass it as a __device__ variable. |
-| C2M110 | more than 31 buffers | A Metal kernel can bind 31 buffers. | Group arguments into a struct passed by value. |
 | C2M111 | code hidden in a macro | A pointer type or call that needs a change comes out of a macro, so it cannot be edited in place. | Replace the macro with an inline function and translate again. |
 | C2M112 | unsupported device function | There is no Metal implementation of this CUDA function in cuda2metal_device.h. | See docs/api-coverage.md for what exists; add the missing function to your copy of the header. |
 | C2M113 | vector component bound to a reference | Metal cannot make a reference to one component of a vector. | Copy it to a variable, call the function, and copy it back. |
-| C2M114 | pointer array in a buffer | A kernel reads a pointer to pointers. Metal only accepts that when the inner pointer sits in a struct. | Wrap the pointer: struct Row { float* p; }. |
 | C2M115 | lambda passed to a kernel | The type of a lambda created on the host cannot be named in Metal. | Use a struct with operator(). |
 | C2M116 | 64-bit atomic operation | Metal has no 64-bit compare-and-swap, exchange or bitwise atomics. | Use 32-bit values, or pack the update so that a 64-bit min/max does the job. |
 | C2M117 | atomic on double | There are no atomic operations on emulated double. | Accumulate per block and combine at the end, or use float. |
@@ -39,8 +37,9 @@ Translated, with a difference that can matter.
 |---|---|---|---|
 | C2M002 | double is emulated | Apple GPUs have no double hardware. The kernel uses cuda2metal_double.h, which does IEEE double arithmetic with integers: the same results, many times slower than float. | Switch to float where the precision is not needed, or use double-single arithmetic for hot loops. |
 | C2M006 | warp-level code assumes 32 lanes | Warp functions are mapped to SIMD-group functions. Apple GPUs run compute kernels 32 wide today, the same as CUDA's warps, but Metal does not promise it. | Check threadExecutionWidth == 32 on the pipeline if you ship this. |
-| C2M007 | pointer stored in managed memory | The struct holds pointers. Device pointers work anywhere. Pointers from cudaMallocManaged or cudaMallocHost are CPU addresses: they are converted when passed as kernel arguments, but not when they sit inside other memory. | Allocate linked structures with cudaMalloc, or store indices instead of pointers. |
+| C2M007 | pointers into registered memory | The program uses cudaHostRegister, and a kernel reads structs that hold pointers. Registered memory keeps its CPU address, which the GPU cannot follow: such pointers are converted when they are kernel arguments, but not when they sit inside other memory. Memory from cudaMalloc, cudaMallocManaged and cudaMallocHost has one address for both and needs nothing. | Allocate what the pointers lead to with cudaMallocManaged or cudaMallocHost instead of registering it. |
 | C2M010 | integer times a double constant | An int is combined with a constant like 0.5, which C++ computes in double. Metal computes it in float, which holds whole numbers exactly only up to 16,777,216. | Fine for small numbers. Otherwise translate with --strict-double, or rewrite the expression with integers. |
+| C2M011 | return before a barrier | The kernel can return while other threads of the block still have a barrier ahead of them. CUDA lets the others carry on. Metal expects every thread to reach every barrier, and the GPU may wait for ever, which can freeze the Mac. | Instead of returning, keep the thread going and skip its work: wrap the work in if (...). `cuda2metal check` runs the kernel on the CPU first and does not give it to the GPU if this happens. |
 
 ## Good to know
 

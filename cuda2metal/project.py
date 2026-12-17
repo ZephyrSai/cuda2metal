@@ -13,13 +13,21 @@ from .metal import MetalUnit
 
 METAL_FLAGS = ["-std=metal3.2", "-fno-fast-math", "-fmetal-enable-logging", "-Wno-c++17-extensions"]
 LIBRARIES = {"cublas": "cuBLAS", "cufft": "cuFFT", "curand": "cuRAND", "thrust": "Thrust", "cusparse": "cuSPARSE", "cusolver": "cuSOLVER", "cudnn": "cuDNN", "npp": "NPP",
-             "cooperative_groups": "cooperative groups", "cub": "CUB", "nvcomp": "nvCOMP", "cutlass": "CUTLASS", "stdexec": "stdexec", "mma": "mma.h", "curand_kernel": "cuRAND device API"}
+             "cub": "CUB", "nvcomp": "nvCOMP", "cutlass": "CUTLASS", "stdexec": "stdexec", "mma": "mma.h", "curand_kernel": "cuRAND device API"}
 
 
 def api_names():
     with open(os.path.join(HERE, "runtime", "cuda_runtime.h")) as f:
         text = f.read()
-    return set(re.findall(r"\bcuda[A-Z]\w*", text))
+    names = set(re.findall(r"\bcuda[A-Z]\w*", text))
+    for h in ("cublas_v2.h", "cufft.h", "curand.h", "curand_kernel.h"):
+        with open(os.path.join(HERE, "runtime", h)) as f:
+            text = f.read()
+        names |= set(re.findall(r"\b(?:cublas|cufft|curand|CUBLAS_|CUFFT_|CURAND_)\w*", text))
+        for body in re.findall(r"cublas##P##(\w+)", text):
+            names |= {"cublas" + p + body for p in "SDCZ"}
+        names |= {"cublasI" + p + b for p in "sdcz" for b in ("amax", "amin")}
+    return names
 
 
 class Project:
@@ -31,6 +39,7 @@ class Project:
         self.name = name or os.path.basename(self.root) or "app"
         self.diags = Diagnostics()
         self.host, self.metal, self.units, self.sources = {}, {}, [], []
+        self.checked = {}
         self.parse_errors = []
         self.uses_double = False
 
@@ -64,17 +73,19 @@ class Project:
                     break           # everything after the missing library header would be noise; _host_scan reports it
                 self.diags.add("C2M203", (f, 1), re.sub(r"^.*?error: ", "", e.split("\n")[0]))
             text = u.metal_source()
-            if any(re.search(r"\bcuda(MallocManaged|MallocHost|HostAlloc|HostRegister)\b", u.src(p).text) for p in u._project):
+            if any(re.search(r"\bcudaHostRegister\b", u.src(p).text) for p in u._project):
                 self._managed_pointers(u)
             if u.kernels:
                 self.metal[stem] = text
                 self.uses_double |= u.uses_double
             h = HostWriter(u)
+            cpu = HostWriter(u, check=True)
             out = base + ".cpp" if ext == ".cu" else r
             if ext == ".cu" and any(self.rel(g) == out for g in self.files):
                 out = base + ".cu.cpp"
             for p in u._project:
                 self._host_scan(u, p, known)
+                self.checked[out if p == f else self.rel(p)] = cpu.text(p)
                 if p == f:
                     self.host[out] = h.text(p)
                     self.sources.append(out)
@@ -87,6 +98,9 @@ class Project:
         for u in self.units:
             if self.rel(u.path) in included and self.rel(u.path) not in self.host:
                 self.host[self.rel(u.path)] = HostWriter(u).text(u.path)
+                self.checked[self.rel(u.path)] = HostWriter(u, check=True).text(u.path)
+        for r in self.sources:
+            self.checked.setdefault(r, self.host[r])
         return self
 
     def _managed_pointers(self, u):
@@ -101,29 +115,30 @@ class Project:
         src = u.src(path)
         defined = None
         for t in src.tokens:
-            if t.kind == "ident" and re.match(r"cuda[A-Z]", t.text) and t.text not in known:
+            library = t.kind == "ident" and re.match(r"(cublas|cufft|curand)[A-Z_]|(CUBLAS|CUFFT|CURAND)_", t.text)
+            if t.kind == "ident" and (library or re.match(r"cuda[A-Z]", t.text)) and t.text not in known:
                 if defined is None:
                     defined = " ".join(u.src(p).text for p in u._project)
                 if re.search(r"(?:#\s*define\s+|\b(?:void|int|bool|auto|double|float|struct|class|enum|cudaError_t|using|typename|size_t)[\s*&]+)%s\b" % t.text, defined) or re.search(r"\b%s\s*(?:=[^=]|;|,)" % t.text, defined):
                     continue
-                self.diags.add("C2M202", u.where(path, t.start), t.text)
+                self.diags.add("C2M201" if library else "C2M202", u.where(path, t.start), t.text)
         for m in re.finditer(r"#\s*include\s*[<\"]([^>\"]+)", src.text):
             key = re.split(r"[/_.]", m.group(1))[0]
-            key = "cooperative_groups" if m.group(1).startswith("cooperative_groups") else "curand_kernel" if m.group(1).startswith("curand_kernel") else key
+            if os.path.exists(os.path.join(HERE, "runtime", m.group(1))):
+                continue
+            key = "curand_kernel" if m.group(1).startswith("curand_kernel") else key
             key = next((k for k in sorted(LIBRARIES, key=len, reverse=True) if key.startswith(k) and len(k) > 3), key)
             if key in LIBRARIES and not os.path.exists(os.path.join(os.path.dirname(path), m.group(1))):
-                self.diags.add("C2M201" if key not in ("cooperative_groups", "curand_kernel", "mma") else "C2M107" if key == "cooperative_groups" else "C2M108", u.where(path, m.start()), "%s (%s)" % (LIBRARIES[key], m.group(1)))
+                self.diags.add("C2M201" if key not in ("curand_kernel", "mma") else "C2M108", u.where(path, m.start()), "%s (%s)" % (LIBRARIES[key], m.group(1)))
 
     # ---------------------------------------------------------------- output
     def write(self, out):
         os.makedirs(os.path.join(out, "c2m"), exist_ok=True)
         os.makedirs(os.path.join(out, "metal"), exist_ok=True)
         rt = os.path.join(HERE, "runtime")
-        for f in sorted(os.listdir(rt)):
-            if f == "cuda2metal_double.h" and not self.uses_double:
-                continue
-            shutil.copy(os.path.join(rt, f), os.path.join(out, "c2m", f))
-        for r, data in self.host.items():
+        shutil.copytree(rt, os.path.join(out, "c2m"), dirs_exist_ok=True, ignore=lambda d, fs: [f for f in fs if f == "cuda2metal_double.h" and not self.uses_double])
+        shutil.copytree(os.path.join(HERE, "check"), os.path.join(out, "c2m", "check"), dirs_exist_ok=True)
+        for r, data in list(self.host.items()) + [(os.path.join("check", r), d) for r, d in self.checked.items()]:
             p = os.path.join(out, r)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "wb") as f:
@@ -166,9 +181,10 @@ SHADERS := $(METAL:%=%.metal) cuda2metal_device.h{dbl}
 endif
 
 all: $(APP) $(SHADERS)
+shaders: $(SHADERS)
 
 $(APP): $(SOURCES) c2m_runtime.o
-\tclang++ $(CXXFLAGS) $(SOURCES) c2m_runtime.o -framework Metal -framework Foundation -framework IOKit -o $@
+\tclang++ $(CXXFLAGS) $(SOURCES) c2m_runtime.o -framework Metal -framework Foundation -framework IOKit -framework Accelerate -o $@
 c2m_runtime.o: c2m/c2m_runtime.mm c2m/cuda_runtime.h
 \tclang++ -std=c++17 -O2 -fobjc-arc -Ic2m -c $< -o $@
 %.metallib: metal/%.metal c2m/cuda2metal_device.h
@@ -177,10 +193,15 @@ c2m_runtime.o: c2m/c2m_runtime.mm c2m/cuda_runtime.h
 \tcp $< $@
 cuda2metal_%.h: c2m/cuda2metal_%.h
 \tcp $< $@
+# runs every kernel on the CPU as well, from the original source, and compares: make check ARGS="..."
+check: $(APP)_check $(SHADERS)
+\t./$(APP)_check $(ARGS)
+$(APP)_check: $(SOURCES:%=check/%) c2m/check/c2m_check.cpp c2m/check/c2m_cpu.h c2m_runtime.o
+\tclang++ -std={std} -O2 -w -DC2M_CHECK -Ic2m -Ic2m/check -Icheck {cflags} $(SOURCES:%=check/%) c2m/check/c2m_check.cpp c2m_runtime.o -framework Metal -framework Foundation -framework IOKit -framework Accelerate -o $@
 clean:
-\trm -f $(APP) *.metallib *.air c2m_runtime.o
-.PHONY: all clean
-""".format(app=self.name, src=" ".join(src), metal=" ".join(sorted(self.metal)), std=self.standard, flags=" ".join(self.extra_flags()), mflags=" ".join(METAL_FLAGS),
+\trm -f $(APP) $(APP)_check *.metallib *.air c2m_runtime.o
+.PHONY: all shaders check clean
+""".format(cflags=" ".join("-Icheck/" + f[2:] if f.startswith("-I") and not f.startswith("-I/") else f for f in self.extra_flags()), app=self.name, src=" ".join(src), metal=" ".join(sorted(self.metal)), std=self.standard, flags=" ".join(self.extra_flags()), mflags=" ".join(METAL_FLAGS),
            dbl=" cuda2metal_double.h" if self.uses_double else "")
 
     def counts(self):
@@ -212,6 +233,7 @@ clean:
             rows.append("| `%s` | `metal/%s.metal` | %s | %s |" % (fn.name, u.stem, slots, state))
         out = ["# Porting notes for %s" % self.name, "", "Written by cuda2metal %s." % __version__, "",
                "%d kernels translated. %d things need a person, %d warnings, %d notes." % (len(rows), c[STOP], c[WARN], c[NOTE]), "", "## Kernels", "",
+               "Before the first real run, use `make check ARGS=\"...\"`. It runs each kernel on the CPU from the original source, then compares the GPU's results. A kernel that never ends can freeze the whole Mac; this finds it first.", "",
                "| Kernel | File | Buffer slots | State |", "|---|---|---|---|"] + rows
         for level, title in ((STOP, "Needs a person"), (WARN, "Check these"), (NOTE, "Good to know")):
             items = [d for d in self.diags.items if CODES[d[0]][0] == level]
@@ -244,6 +266,6 @@ def gather(paths):
     return out
 
 
-def build(out, quiet=False):
-    r = subprocess.run(["make", "-j8", "-C", out], capture_output=True, text=True)
+def build(out, target=None):
+    r = subprocess.run(["make", "-j8", "-C", out] + ([target, "shaders"] if target else []), capture_output=True, text=True)
     return r.returncode == 0, r.stdout + r.stderr

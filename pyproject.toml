@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cuda2metal"
 dynamic = ["version"]
-description = "Port CUDA projects to Metal: readable shaders, working host code, and a list of what is left to do"
+description = "Port CUDA projects to Metal: readable shaders, working host code, and a check that the results match"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
@@ -22,7 +22,7 @@ cuda2metal = "cuda2metal.cli:main"
 packages = ["cuda2metal"]
 
 [tool.setuptools.package-data]
-cuda2metal = ["runtime/*", "parse/*"]
+cuda2metal = ["runtime/**/*", "parse/*", "check/*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "cuda2metal.__version__" }

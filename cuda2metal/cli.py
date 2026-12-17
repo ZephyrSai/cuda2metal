@@ -17,6 +17,7 @@ def add_compile_options(p):
     p.add_argument("-D", dest="defs", action="append", default=[], metavar="NAME=VALUE", help="macro")
     p.add_argument("--std", default="c++17", help="C++ standard of the source (default c++17)")
     p.add_argument("--strict-double", action="store_true", help="compute in emulated double wherever C++ would, even if only a constant is double")
+    p.add_argument("--max-steps", type=int, metavar="N", help="with the guard on: loop steps a thread may make in one launch (default 2,000,000)")
     p.add_argument("--root", help="project folder; paths in the output are relative to it")
 
 
@@ -29,6 +30,8 @@ def project(a, name=None):
             raise ToolError("no such file: " + f)
     root = a.root or (a.paths[0] if len(a.paths) == 1 and os.path.isdir(a.paths[0]) else None)
     args = ["-I" + os.path.realpath(i) for i in a.inc] + ["-D" + d for d in a.defs] + (["--strict-double"] if a.strict_double else [])
+    if getattr(a, "guard", False):
+        args += ["--guard"] + (["-DC2M_MAX_STEPS=%d" % a.max_steps] if a.max_steps else [])
     return Project(files, root, args, name, a.std).translate()
 
 
@@ -47,7 +50,7 @@ def cmd_port(a):
     p = project(a, a.name)
     p.write(a.output)
     summary(p)
-    print("wrote %s (read PORTING.md first, then: make -C %s)" % (a.output, a.output))
+    print("wrote %s. Read PORTING.md first, then: make -C %s check" % (a.output, a.output))
     if a.build:
         ok, log = build(a.output)
         if not ok:
@@ -68,6 +71,25 @@ def cmd_run(a):
             print(log, file=sys.stderr)
             return 1
         return subprocess.call([os.path.join(tmp, "app")] + a.args)
+
+
+def cmd_check(a):
+    """the same as run, with every kernel also executed on the CPU and compared"""
+    with tempfile.TemporaryDirectory(prefix="cuda2metal-") as tmp:
+        p = project(a, "app")
+        p.write(tmp)
+        if p.diags.blocking:
+            summary(p, sys.stderr)
+        ok, log = build(tmp, "app_check")
+        if not ok:
+            print(log, file=sys.stderr)
+            return 1
+        env = dict(os.environ)
+        if a.cpu_only:
+            env["C2M_CPU_ONLY"] = "1"
+        if a.launches:
+            env["C2M_CHECK_LAUNCHES"] = str(a.launches)
+        return subprocess.call([os.path.join(tmp, "app_check")] + a.args, env=env)
 
 
 def cmd_scan(a):
@@ -108,7 +130,7 @@ def cmd_doctor(_a):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="cuda2metal", description="Port CUDA projects to Metal: readable .metal files, working host code, and a list of what is left to do.")
+    ap = argparse.ArgumentParser(prog="cuda2metal", description="Port CUDA projects to Metal: readable .metal files, working host code, and a check that the results match.")
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("port", help="translate sources into a new folder")
@@ -116,11 +138,20 @@ def main(argv=None):
     p.add_argument("-o", "--output", required=True, help="folder to write")
     p.add_argument("--name", help="name of the program")
     p.add_argument("--build", action="store_true", help="build it too")
+    p.add_argument("--guard", action="store_true", help="make every loop stop after --max-steps, so that a bug cannot freeze the Mac")
     p.set_defaults(fn=cmd_port)
     p = sub.add_parser("run", help="translate, build and run in a temporary folder")
     add_compile_options(p)
+    p.add_argument("--no-guard", dest="guard", action="store_false", help="let kernels loop as long as they like. An endless one can freeze the whole Mac")
     p.add_argument("--args", nargs=argparse.REMAINDER, default=[], help="everything after this goes to the program")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("check", help="run the program with every kernel executed on the CPU too, and compare the results")
+    add_compile_options(p)
+    p.add_argument("--cpu-only", action="store_true", help="run the kernels on the CPU only and send nothing to the GPU")
+    p.add_argument("--launches", type=int, metavar="N", help="how many launches of each kernel to compare (default 5)")
+    p.add_argument("--no-guard", dest="guard", action="store_false", help="let kernels loop as long as they like. An endless one can freeze the whole Mac")
+    p.add_argument("--args", nargs=argparse.REMAINDER, default=[], help="everything after this goes to the program")
+    p.set_defaults(fn=cmd_check)
     p = sub.add_parser("scan", help="report what a port would involve, without writing files")
     add_compile_options(p)
     p.set_defaults(fn=cmd_scan)

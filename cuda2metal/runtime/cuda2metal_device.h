@@ -103,8 +103,15 @@ template <class T> struct remove_space { typedef T type; };
 template <class T> struct remove_space<device T> { typedef T type; };
 template <class T> struct remove_space<threadgroup T> { typedef T type; };
 template <class T> struct remove_space<constant T> { typedef T type; };
-/* a pointer that can itself be pointed to from a buffer (Metal refuses device T* device* there) */
-template <class P> struct ptr { P p; operator P() const thread { return p; } operator P() const device { return p; } operator P() const constant { return p; } };
+/* a pointer kept in a buffer (Metal refuses device T* device* there, but takes a struct with a pointer in it) */
+template <class P> struct ptr {
+    P p;
+    ptr() thread = default;
+    ptr(P q) : p(q) {}
+    operator P() const thread { return p; }
+    operator P() const device { return p; }
+    operator P() const constant { return p; }
+};
 }
 
 /* ------------------------------------------------------------------ synchronisation */
@@ -113,6 +120,55 @@ inline void __syncwarp(uint = 0xffffffffu) { simdgroup_barrier(mem_flags::mem_de
 inline void __threadfence() { atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device); }
 inline void __threadfence_system() { __threadfence(); }
 inline void __threadfence_block() { atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup); }
+
+/* Safe mode (cuda2metal run, or port --guard): every loop counts its steps and ends when a thread has made too many.
+ * The GPU also draws the screen, and macOS does not reliably stop a kernel that never ends: without this, one endless
+ * loop can freeze the whole Mac. Loops that contain a barrier are counted in rounds, the same for every thread, so that
+ * no thread is left waiting for one that has gone. The runtime reports a stopped kernel as cudaErrorLaunchTimeout. */
+#ifndef C2M_MAX_STEPS
+#define C2M_MAX_STEPS 2000000
+#endif
+namespace c2m {
+struct guard {
+    device atomic_uint* flag;
+    uint steps, rounds;
+    bool tripped() const thread { return flag && atomic_load_explicit(flag, memory_order_relaxed) != 0; }
+    void trip() thread { if (flag) atomic_store_explicit(flag, 1u, memory_order_relaxed); }
+    /* one thread looks, so that the whole block agrees */
+    bool stopped(threadgroup uint& shared, uint index) const thread {
+        if (index == 0) shared = tripped();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        return shared != 0;
+    }
+    bool stop() thread {
+        if (steps >= C2M_MAX_STEPS) return true;
+        ++steps;
+        if (steps == C2M_MAX_STEPS) trip();
+        else if ((steps & 1023) == 0 && tripped()) steps = C2M_MAX_STEPS;      /* another thread got there first */
+        return steps >= C2M_MAX_STEPS;
+    }
+    bool round() thread {
+        if (rounds >= C2M_MAX_STEPS / 8) return true;
+        if (++rounds < C2M_MAX_STEPS / 8) return false;
+        trip();
+        return true;
+    }
+};
+}
+
+/* barriers that also count votes; the translator passes one shared counter */
+inline int __syncthreads_count(threadgroup atomic_uint* votes, int vote) {
+    __syncthreads();
+    atomic_store_explicit(votes, 0u, memory_order_relaxed);
+    __syncthreads();
+    if (vote) atomic_fetch_add_explicit(votes, 1u, memory_order_relaxed);
+    __syncthreads();
+    const int n = (int)atomic_load_explicit(votes, memory_order_relaxed);
+    __syncthreads();
+    return n;
+}
+inline int __syncthreads_and(threadgroup atomic_uint* votes, int vote) { return __syncthreads_count(votes, !vote) == 0; }
+inline int __syncthreads_or(threadgroup atomic_uint* votes, int vote) { return __syncthreads_count(votes, vote) != 0; }
 
 /* ------------------------------------------------------------------ atomics: relaxed, return the old value */
 #define C2M_ATOMIC32(AS, T, AT)                                                                                                        \
@@ -235,6 +291,147 @@ inline int __all(bool p) { return simd_all(p); }
 inline uint __activemask() { return c2m::active(); }
 template <class T> inline uint __match_any_sync(uint mask, T v) { return c2m::match_any(v) & mask; }
 template <class T> inline uint __match_all_sync(uint mask, T v, thread int* same) { const uint m = mask & c2m::active(); *same = (c2m::match_any(v) & m) == m; return *same ? m : 0; }
+
+/* ------------------------------------------------------------------ cooperative groups, up to one block */
+namespace cooperative_groups {
+struct thread_block {
+    uint3 at, dims;
+    uint lane;
+    void sync() const { __syncthreads(); }
+    uint size() const { return dims.x * dims.y * dims.z; }
+    uint num_threads() const { return size(); }
+    uint thread_rank() const { return at.x + dims.x * (at.y + dims.y * at.z); }
+    uint3 thread_index() const { return at; }
+    uint3 dim_threads() const { return dims; }
+    uint3 group_dim() const { return dims; }
+};
+inline thread_block this_thread_block(uint3 threadIdx, uint3 blockDim, uint simdLane) { return {threadIdx, blockDim, simdLane}; }
+struct grid_group {
+    uint3 at, block, dims, grid;
+    ulong size() const { return (ulong)dims.x * dims.y * dims.z * grid.x * grid.y * grid.z; }
+    ulong num_threads() const { return size(); }
+    ulong thread_rank() const { return (ulong)(block.x + grid.x * (block.y + grid.y * block.z)) * dims.x * dims.y * dims.z + at.x + dims.x * (at.y + dims.y * at.z); }
+};
+inline grid_group this_grid(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim) { return {threadIdx, blockIdx, blockDim, gridDim}; }
+/* N lanes of one warp, N up to 32 */
+template <uint N> struct thread_block_tile {
+    uint lane;
+    void sync() const { __syncwarp(); }
+    uint size() const { return N; }
+    uint num_threads() const { return N; }
+    uint thread_rank() const { return lane & (N - 1); }
+    uint first() const { return lane & ~(N - 1); }
+    uint meta_group_size() const { return 32 / N; }       /* within one warp */
+    uint members() const { return (N == 32 ? ~0u : (1u << (N & 31)) - 1) << first(); }
+    template <class T> T shfl(T v, uint src) const { return c2m::shfl(lane, v, src, N); }
+    template <class T> T shfl_down(T v, uint d) const { return c2m::shfl_down(lane, v, d, N); }
+    template <class T> T shfl_up(T v, uint d) const { return c2m::shfl_up(lane, v, d, N); }
+    template <class T> T shfl_xor(T v, uint x) const { return c2m::shfl_xor(lane, v, x, N); }
+    uint ballot(bool p) const { return (c2m::lanes(p) & members()) >> first(); }
+    int any(bool p) const { return (c2m::lanes(p) & members()) != 0; }
+    int all(bool p) const { const uint m = members() & c2m::active(); return (c2m::lanes(p) & m) == m; }
+};
+template <uint N> inline thread_block_tile<N> tiled_partition(thread_block g) { static_assert(N <= 32 && (N & (N - 1)) == 0, "tiles wider than a warp are not supported"); return {g.lane}; }
+/* the lanes that reach this point together */
+struct coalesced_group {
+    uint lane, members;
+    void sync() const { __syncwarp(); }
+    uint size() const { return popcount(members); }
+    uint num_threads() const { return size(); }
+    uint thread_rank() const { return popcount(members & ((1u << lane) - 1)); }
+    int any(bool p) const { return (c2m::lanes(p) & members) != 0; }
+    int all(bool p) const { return (c2m::lanes(p) & members) == members; }
+};
+inline coalesced_group coalesced_threads(uint simdLane) { return {simdLane, c2m::active()}; }
+inline void sync(thread_block g) { g.sync(); }
+template <uint N> inline void sync(thread_block_tile<N> g) { g.sync(); }
+template <uint N, class T> inline T broadcast(thread_block_tile<N> g, T v, uint root) { return g.shfl(v, root); }
+template <class T> struct plus { T operator()(T a, T b) const { return a + b; } };
+template <class T> struct multiplies { T operator()(T a, T b) const { return a * b; } };
+template <class T> struct less { T operator()(T a, T b) const { return b < a ? b : a; } };
+template <class T> struct greater { T operator()(T a, T b) const { return a < b ? b : a; } };
+template <class T> struct bit_and { T operator()(T a, T b) const { return a & b; } };
+template <class T> struct bit_or { T operator()(T a, T b) const { return a | b; } };
+template <class T> struct bit_xor { T operator()(T a, T b) const { return a ^ b; } };
+template <uint N, class T, class Op> inline T reduce(thread_block_tile<N> g, T v, Op op) { for (uint d = N / 2; d; d >>= 1) v = op(v, g.shfl_xor(v, d)); return v; }
+template <uint N, class T, class Op> inline T inclusive_scan(thread_block_tile<N> g, T v, Op op) { for (uint d = 1; d < N; d <<= 1) { const T left = g.shfl_up(v, d); if (g.thread_rank() >= d) v = op(left, v); } return v; }
+template <uint N, class T, class Op> inline T exclusive_scan(thread_block_tile<N> g, T v, Op op, T start) { const T all = inclusive_scan(g, v, op), left = g.shfl_up(all, 1); return g.thread_rank() ? op(start, left) : start; }
+template <uint N, class T, class Op> inline T exclusive_scan(thread_block_tile<N> g, T v, Op op) { return exclusive_scan(g, v, op, T(0)); }
+}
+
+/* ------------------------------------------------------------------ CUB, the functions used inside kernels */
+namespace cub {
+enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING, BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY, BLOCK_REDUCE_WARP_REDUCTIONS };
+enum BlockScanAlgorithm { BLOCK_SCAN_RAKING, BLOCK_SCAN_RAKING_MEMOIZE, BLOCK_SCAN_WARP_SCANS };
+struct Sum { template <class T> T operator()(T a, T b) const { return a + b; } };
+struct Max { template <class T> T operator()(T a, T b) const { return a < b ? b : a; } };
+struct Min { template <class T> T operator()(T a, T b) const { return b < a ? b : a; } };
+/* lane l ends up with lanes l, l+1 ... of its group of w combined, in order */
+template <class T, class Op> inline T c2m_gather(uint lane, uint w, T v, Op op) {
+    for (uint d = 1; d < w; d <<= 1) { const bool there = lane % w + d < w; const T o = c2m::take(v, there ? lane + d : lane); if (there) v = op(v, o); }
+    return v;
+}
+template <class T, int X, BlockReduceAlgorithm A = BLOCK_REDUCE_RAKING, int Y = 1, int Z = 1> struct BlockReduce {
+    struct TempStorage { T v[(X * Y * Z + 31) / 32]; };
+    threadgroup TempStorage* t;
+    BlockReduce(threadgroup TempStorage& s) : t(&s) {}
+    template <class Op> T Reduce(uint3 threadIdx, uint3 blockDim, uint simdLane, T v, Op op) const {
+        const uint rank = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z), n = blockDim.x * blockDim.y * blockDim.z;
+        v = c2m_gather(simdLane, min(32u, n - (rank - simdLane)), v, op);
+        if (simdLane == 0) t->v[rank / 32] = v;
+        __syncthreads();
+        if (rank == 0) for (uint w = 1; w < (n + 31) / 32; ++w) v = op(v, T(t->v[w]));
+        __syncthreads();
+        return v;
+    }
+    T Sum(uint3 threadIdx, uint3 blockDim, uint simdLane, T v) const { return Reduce(threadIdx, blockDim, simdLane, v, cub::Sum()); }
+};
+template <class T, int N = 32> struct WarpReduce {
+    struct TempStorage { T v[1]; };
+    WarpReduce(threadgroup TempStorage&) {}
+    template <class Op> T Reduce(uint3, uint3, uint simdLane, T v, Op op) const { return c2m_gather(simdLane, (uint)N, v, op); }
+    T Sum(uint3, uint3, uint simdLane, T v) const { return c2m_gather(simdLane, (uint)N, v, cub::Sum()); }
+};
+template <class T, int X, BlockScanAlgorithm A = BLOCK_SCAN_RAKING, int Y = 1, int Z = 1> struct BlockScan {
+    struct TempStorage { T v[X * Y * Z]; };
+    threadgroup TempStorage* t;
+    BlockScan(threadgroup TempStorage& s) : t(&s) {}
+    /* each warp scans itself, then adds what came before it */
+    template <class Op> void run(uint3 threadIdx, uint3 blockDim, uint simdLane, T v, thread T& inclusive, thread T& before, thread bool& first, Op op) const {
+        const uint rank = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
+        for (uint d = 1; d < 32; d <<= 1) { const T left = c2m::take(v, simdLane >= d ? simdLane - d : simdLane); if (simdLane >= d) v = op(left, v); }
+        t->v[rank] = v;
+        __syncthreads();
+        bool any = false;
+        T sum = v;
+        for (uint e = 31; e < rank - simdLane; e += 32) { sum = any ? op(sum, T(t->v[e])) : T(t->v[e]); any = true; }
+        inclusive = any ? op(sum, v) : v;
+        first = rank == 0;
+        if (simdLane) { const T left = t->v[rank - 1]; before = any ? op(sum, left) : left; } else before = sum;
+        __syncthreads();
+    }
+    template <class Op> void InclusiveScan(uint3 i, uint3 d, uint l, T v, thread T& out, Op op) const { T a, b; bool f; run(i, d, l, v, a, b, f, op); out = a; }
+    template <class Op> void ExclusiveScan(uint3 i, uint3 d, uint l, T v, thread T& out, T start, Op op) const { T a, b; bool f; run(i, d, l, v, a, b, f, op); out = f ? start : op(start, b); }
+    void InclusiveSum(uint3 i, uint3 d, uint l, T v, thread T& out) const { InclusiveScan(i, d, l, v, out, cub::Sum()); }
+    void ExclusiveSum(uint3 i, uint3 d, uint l, T v, thread T& out) const { ExclusiveScan(i, d, l, v, out, T(0), cub::Sum()); }
+};
+}
+
+/* ------------------------------------------------------------------ cuRAND inside kernels: PCG, not NVIDIA's sequences */
+struct curandState { ulong state, step; float spare; int has_spare; };
+typedef curandState curandState_t; typedef curandState curandStateXORWOW_t; typedef curandState curandStatePhilox4_32_10_t; typedef curandState curandStateMRG32k3a_t;
+#define C2M_RANDOM(AS)                                                                                                                  \
+    /* n steps at once, in 64 rounds at most */                                                                                         \
+    inline void c2m_skip(ulong n, AS curandState* s) { ulong m = 6364136223846793005ul, p = s->step, M = 1, P = 0; for (int i = 0; i < 64 && n; ++i, n >>= 1) { if (n & 1) { M *= m; P = P * m + p; } p *= m + 1; m *= m; } s->state = M * s->state + P; } \
+    inline uint curand(AS curandState* s) { const ulong o = s->state; s->state = o * 6364136223846793005ul + s->step; const uint x = uint(((o >> 18) ^ o) >> 27), r = uint(o >> 59); return x >> r | x << (-r & 31); } \
+    inline void curand_init(ulong seed, ulong stream, ulong offset, AS curandState* s) { s->step = stream * 2 + 1; s->state = (seed + s->step) * 6364136223846793005ul + s->step; s->has_spare = 0; s->spare = 0; curand(s); c2m_skip(offset, s); } \
+    inline float curand_uniform(AS curandState* s) { return float((curand(s) >> 9) + 1) * 0x1p-23f; }                                    \
+    inline float2 curand_normal2(AS curandState* s) { const float r = precise::sqrt(-2 * precise::log(curand_uniform(s))), a = 6.2831853f * curand_uniform(s); return float2(r * precise::cos(a), r * precise::sin(a)); } \
+    inline float curand_normal(AS curandState* s) { if (s->has_spare) { s->has_spare = 0; return s->spare; } const float2 n = curand_normal2(s); s->spare = n.y; s->has_spare = 1; return n.x; } \
+    inline float4 curand_uniform4(AS curandState* s) { const float a = curand_uniform(s), b = curand_uniform(s), c = curand_uniform(s); return float4(a, b, c, curand_uniform(s)); } \
+    inline uint4 curand4(AS curandState* s) { const uint a = curand(s), b = curand(s), c = curand(s); return uint4(a, b, c, curand(s)); }
+C2M_RANDOM(device) C2M_RANDOM(thread) C2M_RANDOM(threadgroup)
+#undef C2M_RANDOM
 
 /* ------------------------------------------------------------------ bits */
 inline int __popc(uint x) { return popcount(x); }
@@ -413,6 +610,9 @@ inline half2 __hsub2(half2 a, half2 b) { return a - b; }
 inline half2 __hmul2(half2 a, half2 b) { return a * b; }
 inline half2 __hfma2(half2 a, half2 b, half2 c) { return fma(a, b, c); }
 inline half __hadd(half a, half b) { return a + b; }
+inline half __int2half_rn(int a) { return half(a); }
+inline int __half2int_rn(half a) { return int(rint(a)); }
+inline int __half2int_rz(half a) { return int(a); }
 inline half __hsub(half a, half b) { return a - b; }
 inline half __hdiv(half a, half b) { return a / b; }
 inline half2 __hdiv2(half2 a, half2 b) { return a / b; }
@@ -490,7 +690,7 @@ using metal::abs; using metal::atan2; using metal::ceil; using metal::cos; using
 using metal::isfinite; using metal::isinf; using metal::isnan; using metal::log; using metal::max; using metal::min; using metal::pow; using metal::round;
 using metal::sin; using metal::sqrt; using metal::tan; using metal::tanh; using metal::is_same; using metal::is_same_v; using metal::conditional_t;
 using metal::enable_if_t; using metal::is_integral; using metal::is_floating_point; using metal::integral_constant; using metal::true_type; using metal::false_type;
-using metal::numeric_limits; using metal::conditional; using metal::enable_if; using metal::remove_reference; using metal::remove_cv; using metal::is_signed; using metal::is_unsigned; using metal::make_unsigned;
+using metal::numeric_limits; using metal::conditional; using metal::enable_if; using metal::remove_reference; using metal::remove_cv; using metal::is_pointer; using metal::is_signed; using metal::is_unsigned; using metal::make_unsigned;
 using ::uint8_t; using ::uint16_t; using ::uint32_t; using ::uint64_t; using ::int8_t; using ::int16_t; using ::int32_t; using ::int64_t; using ::size_t; using metal::declval; using metal::remove_reference_t;
 #define C2M_SWAP(A, B) template <class T> inline void swap(A T& a, B T& b) { const T t = a; a = b; b = t; }
 C2M_SWAP(thread, thread) C2M_SWAP(device, device) C2M_SWAP(threadgroup, threadgroup) C2M_SWAP(device, thread) C2M_SWAP(thread, device)

@@ -1,11 +1,12 @@
 # How it works
 
-About 3,600 lines of Python with no dependencies, plus a runtime in Objective-C++ and two Metal headers.
+About 3,900 lines of Python with no dependencies, plus a runtime in Objective-C++ and two Metal headers.
 
 ```
 foo.cu ──> clang.py ──> analyze.py ──> metal.py ──> metal/foo.metal
              │                    └──> host.py  ──> foo.cpp
              └ Xcode's own libclang reads CUDA; parse/ declares what the CUDA toolkit would
+                                  └──> host.py  ──> check/foo.cpp   the kernels as CPU code, for make check
 ```
 
 **Reading.** Apple's `libclang.dylib` understands CUDA syntax, including `<<<...>>>`. `clang.py` binds the sixty or so functions needed with `ctypes`. `parse/c2m_device_api.h` and `runtime/cuda_runtime.h` stand in for NVIDIA's headers.
@@ -18,8 +19,12 @@ foo.cu ──> clang.py ──> analyze.py ──> metal.py ──> metal/foo.me
 
 **Host code.** Kernels become ordinary functions that bind arguments and launch. Device-only functions are removed. Everything else is untouched.
 
-**The runtime.** `cudaMalloc` returns the GPU address of an `MTLBuffer`, so pointers can be stored in structs and in GPU memory, as in CUDA. Pointer arguments are looked up and bound as buffers. A residency set keeps everything reachable. Each stream is a command queue with a shared event that counts finished work; the default stream waits for the others and they for it. Launches start at once if the GPU is idle and are batched otherwise.
+**The runtime.** `cudaMalloc` takes fresh pages, wraps them in an `MTLBuffer` without copying, asks for the buffer's GPU address, and maps the same pages into the process a second time at exactly that address (`mach_vm_remap`). From then on one pointer is valid on both sides, also inside structs and linked lists. Pointer arguments are looked up and bound as buffers. A residency set keeps everything reachable. Each stream is a command queue with a shared event that counts finished work; the default stream waits for the others and they for it. Launches start at once if the GPU is idle and are batched otherwise.
 
-**Guards.** Every struct shared by host and GPU gets a `static_assert` on its size in the Metal file. Where Apple's compiler accepts code that the GPU runs wrongly (recursion), the file contains an `#error`.
+**Checking.** `check/c2m_cpu.h` defines CUDA's device functions for the CPU, and the kernel's original source is compiled against it. Each thread of a block is a fiber, with a small stack and a hand-written context switch, so a barrier is a switch to the next thread. Lanes of a warp meet at each shuffle or vote; if they arrive at different ones, those furthest back in the source go first, which is how a GPU brings them together again after a branch. Around each launch the checker saves all GPU memory, runs the CPU version, keeps its result, restores the memory, runs the GPU and compares.
+
+**Safe mode.** With `--guard` every loop starts with `if (c2m_guard.stop()) break;`, which counts the thread's steps. Loops with a barrier inside count rounds instead, because every thread goes round those equally often: they all leave together, and nobody waits for a thread that has gone.
+
+**Other guards.** Every struct shared by host and GPU gets a `static_assert` on its size in the Metal file. Where Apple's compiler accepts code that the GPU runs wrongly (recursion), the file contains an `#error`.
 
 **Why not Metal 4.1?** It adds pointers without a memory space, which would make most of this unnecessary. Libraries built for it do not load on macOS 26 or earlier, so the output targets Metal 3.2 (macOS 15).

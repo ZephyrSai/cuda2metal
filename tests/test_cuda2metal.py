@@ -3,6 +3,7 @@
 The programs in tests/programs are translated, built, and run on this machine's GPU; each compares the GPU with the CPU.
 On a Mac without an Apple GPU (most CI machines) they are only built; elsewhere only the translation is checked."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,10 @@ def program_test(name):
                     r = subprocess.run(["make", "-C", out], capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-3000:])
             return
-        r = subprocess.run([sys.executable, "-m", "cuda2metal", "run", src], capture_output=True, text=True, cwd=os.path.dirname(HERE))
+        with open(src) as f:
+            options = re.match(r"// options: (.*)", f.readline())
+        # `run` stops endless loops by itself; the time limit is a second line of defence
+        r = subprocess.run([sys.executable, "-m", "cuda2metal", "run", src] + (options.group(1).split() if options else []), capture_output=True, text=True, cwd=os.path.dirname(HERE), timeout=120)
         self.assertEqual((r.stdout.strip().splitlines() or [""])[-1], "PASS", r.stdout[-3000:] + r.stderr[-3000:])
         self.assertEqual(r.returncode, 0)
     return test
@@ -102,6 +106,98 @@ class MultiFile(unittest.TestCase):
         self.assertFalse([f for f in os.listdir(self.out) if f.endswith(".metallib")])
         r = subprocess.run([self.out + "/demo"], capture_output=True, text=True, cwd="/")
         self.assertIn("PASS", r.stdout, r.stdout + r.stderr)
+
+
+class SamplePrograms(unittest.TestCase):
+    def test_nothing_is_left_for_a_person(self):
+        for f in sorted(os.listdir(os.path.join(HERE, "programs"))):
+            if f.endswith(".cu"):
+                src = os.path.join(HERE, "programs", f)
+                p = Project([src], os.path.dirname(src), []).translate()
+                self.assertEqual(p.diags.blocking, [], f)
+
+
+class SafeMode(unittest.TestCase):
+    """an endless loop on the GPU can freeze the whole Mac, so what protects against it is tested without the GPU too"""
+
+    def test_every_loop_is_counted(self):
+        loops = 0
+        for f in sorted(os.listdir(os.path.join(HERE, "programs"))):
+            if not f.endswith(".cu"):
+                continue
+            src = os.path.join(HERE, "programs", f)
+            with_guard = Project([src], os.path.dirname(src), ["--guard"]).translate()
+            for text in with_guard.metal.values():
+                text = re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+                text = re.sub(r"#define.*", "", text)
+                n = len(re.findall(r"\bfor \(|\bfor\(|\bdo \{|\bwhile \(", text)) - len(re.findall(r"\} while \(", text))
+                checks = len(re.findall(r"c2m_guard\.(?:stop|round)\(\)\) break", text))
+                self.assertGreaterEqual(checks, n, f)
+                loops += n
+        self.assertGreater(loops, 30)
+
+    def test_barrier_loops_stop_together(self):
+        _, m, _ = translate("__global__ void k(int* a, int n) { for (int i = 0; i < n; ++i) { a[threadIdx.x]++; __syncthreads(); } while (a[0] < 0) ++a[1]; }", ["--guard"])
+        self.assertIn("for (int i = 0; i < n; ++i) { if (c2m_guard.round()) break;", m)
+        self.assertIn("while (a[0] < 0) { if (c2m_guard.stop()) break; ++a[1]; }", m)
+
+    def test_off_by_default_in_ports(self):
+        _, m, _ = translate("__global__ void k(int* a) { for (int i = 0; i < 4; ++i) a[i] = 1; }")
+        self.assertNotIn("c2m_guard", m)
+
+
+def check(src, *options, env=None):
+    r = subprocess.run([sys.executable, "-m", "cuda2metal", "check", src] + list(options), capture_output=True, text=True, cwd=os.path.dirname(HERE), timeout=300, env=dict(os.environ, **(env or {})))
+    return r.returncode, r.stdout, r.stderr
+
+
+@unittest.skipUnless(MAC, "needs a Mac")
+class Checker(unittest.TestCase):
+    """the kernels' original source on the CPU, and the comparison with the GPU"""
+
+    def cpu(self, name):
+        code, out, err = check(os.path.join(HERE, "programs", name + ".cu"), "--cpu-only")
+        self.assertIn("PASS", out, out[-1500:] + err[-3000:])
+        self.assertIn("nothing was sent to the GPU", err)
+
+    def test_warp_operations_on_the_cpu(self):
+        self.cpu("warp")
+
+    def test_groups_votes_and_many_arguments_on_the_cpu(self):
+        self.cpu("extended")
+
+    def test_algorithms_on_the_cpu(self):
+        self.cpu("algorithms")
+
+    def test_libraries_on_the_cpu(self):
+        self.cpu("libraries")
+
+    def test_return_before_a_barrier_never_reaches_the_gpu(self):
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/t.cu", HEAD + "__global__ void early(int* a, int n) { if ((int)threadIdx.x >= n) return; a[threadIdx.x] = 1; __syncthreads(); }\nint main() { int* a; cudaMalloc(&a, 256); early<<<1, 64>>>(a, 40); return cudaGetLastError() == cudaErrorLaunchFailure ? 0 : 9; }\n")
+            code, _, err = check(t + "/t.cu")
+        self.assertEqual(code, 0, err)
+        self.assertIn("not given to the GPU", err)
+
+    @unittest.skipUnless(GPU, "needs an Apple GPU")
+    def test_agreement(self):
+        code, out, err = check(os.path.join(HERE, "programs", "algorithms.cu"))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("DIFFERENT", err)
+        self.assertRegex(err, r"matmul +1 launches, +1 checked: (identical|agree)")
+
+    @unittest.skipUnless(GPU, "needs an Apple GPU")
+    def test_a_mistake_in_the_metal_file_is_found(self):
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/t.cu", HEAD + "struct P { float x; int id; };\n__global__ void k(P* p) { p[threadIdx.x].x *= 2; p[threadIdx.x].id++; }\nint main() { P* p; cudaMalloc(&p, 64 * sizeof(P)); for (int i = 0; i < 64; ++i) p[i] = {i + 1.0f, i}; k<<<1, 64>>>(p); cudaDeviceSynchronize(); }\n")
+            pr = Project([t + "/t.cu"], t, ["--guard"], "app").translate()
+            pr.write(t + "/out")
+            for edit, want in ((("x *= 2", "x *= 2"), "identical"), (("x *= 2", "x *= 3"), r"p\[0\] \(byte 0\): 2 on the CPU, 3 on the GPU"), (("id++", "id += 2"), r"p\[0\] \(byte 4\): 1 on the CPU, 2 on the GPU")):
+                write(t + "/out/metal/t.metal", pr.metal["t"].replace(*edit))
+                if os.path.exists(t + "/out/t.metallib"):
+                    os.remove(t + "/out/t.metallib")        # make only sees whole seconds
+                r = subprocess.run(["make", "-C", t + "/out", "check"], capture_output=True, text=True, timeout=120)
+                self.assertRegex(r.stderr, want)
 
 
 class Output(unittest.TestCase):
@@ -146,12 +242,13 @@ SAMPLES = {
     "C2M004": "__constant__ int c; __global__ void k(int* a) { a[0] = c; }",
     "C2M005": "__device__ float mix(float a, float b, float t) { return a + (b - a) * t; } __global__ void k(float* a) { a[0] = mix(a[1], a[2], 0.5f); }",
     "C2M006": "__global__ void k(int* a) { a[0] = __shfl_down_sync(~0u, a[0], 1); }",
-    "C2M007": "struct N { int v; N* next; }; __global__ void k(N* n) { n->v = n->next->v; } void f() { N* p; cudaMallocManaged(&p, sizeof(N)); }",
+    "C2M007": "struct N { int v; N* next; }; __global__ void k(N* n) { n->v = n->next->v; } void f(N* p) { cudaHostRegister(p, sizeof(N), 0); }",
     "C2M008": "__global__ void k(int* a) { a[0] = (int)clock64(); }",
     "C2M009": "__device__ float2 operator+(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); } __global__ void k(float2* a) { a[0] = a[1] + a[2]; }",
     "C2M010": "__global__ void k(int* a) { a[0] = a[1] * 0.5; }",
     "C2M101": "__global__ void k(int* a) { if (a[0]) goto end; a[1] = 1; end: a[2] = 1; }",
-    "C2M102": "struct A { int x; }; struct B : A { int y; }; __global__ void k(B* b) { b->x = b->y; }",
+    "C2M011": "__global__ void k(int* a, int n) { if ((int)threadIdx.x >= n) return; a[threadIdx.x] = 1; __syncthreads(); a[threadIdx.x] = 2; }",
+    "C2M102": "struct A { __device__ virtual int f() { return 1; } }; __global__ void k(A* b, int* o) { o[0] = b->f(); }",
     "C2M103": "__global__ void k(int* a) { __shared__ int s[4]; int* p = a; if (a[0]) p = s; p[0] = 1; }",
     "C2M104": "__global__ void k(unsigned long long* a) { unsigned long long old = atomicAdd(a, 1ull); a[1] = old; }",
     "C2M105": "__global__ void k(int* a) { int* p = new int[4]; a[0] = p[0]; delete[] p; }",
@@ -159,17 +256,15 @@ SAMPLES = {
     "C2M107": "__global__ void inner(int* a) { a[0] = 1; } __global__ void k(int* a) { inner<<<1, 1>>>(a); }",
     "C2M108": "#include <algorithm>\n__global__ void k(int* a) { a[0] = std::clamp(a[0], 1, 5); }",
     "C2M109": "__global__ void k(int* a) { static int n; a[0] = n++; }",
-    "C2M110": "__global__ void k(" + ", ".join("int* a%d" % i for i in range(33)) + ") { a0[0] = 1; }",
     "C2M111": "struct L { int i; __device__ L() { i = threadIdx.x; } }; __global__ void k(int* a) { L l; a[l.i] = 1; }",
-    "C2M112": "__global__ void k(int* a) { a[0] = __syncthreads_count(a[0]); }",
+    "C2M112": "__global__ void k(int* a) { __trap(); }",
     "C2M113": "__device__ void inc(float& x) { x += 1; } __global__ void k(float4* a) { float4 v = a[0]; inc(v.x); a[0] = v; }",
-    "C2M114": "__global__ void k(float** rows) { rows[0][1] = 2; }",
     "C2M115": "template <class F> __global__ void k(int* a, F f) { a[0] = f(1); } void go(int* a) { k<<<1, 1>>>(a, [=] __device__ (int x) { return x + 1; }); }",
     "C2M116": "__global__ void k(unsigned long long* a) { atomicCAS(a, 1ull, 2ull); }",
     "C2M117": "__global__ void k(double* a) { atomicAdd(a, 1.0); }",
     "C2M118": "__device__ int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } __global__ void k(int* a) { a[0] = fib(a[0]); }",
     "C2M119": "__device__ int f(int x) { return x; } __device__ int g(int x) { return -x; } __global__ void k(int* a) { int (*p)(int) = a[0] ? f : g; a[1] = p(2); }",
-    "C2M201": "#include <cublas_v2.h>\n__global__ void k(int* a) { a[0] = 1; }",
+    "C2M201": "#include <cusparse.h>\n__global__ void k(int* a) { a[0] = 1; }",
     "C2M202": "__global__ void k(int* a) { a[0] = 1; } void f() { cudaGraphLaunch(0, 0); }",
     "C2M203": "__global__ void k(int* a) { a[0] = undeclared; }",
 }

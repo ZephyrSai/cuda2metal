@@ -104,7 +104,7 @@ def one(job):
         srcs = [os.path.join(out, s) for s in sorted(set(p.sources))]
         flags = p.extra_flags()
         r = subprocess.run(["clang++", "-std=" + std, "-O2", "-w", "-I" + out + "/c2m", "-I" + out] + [("-I" + os.path.join(out, f[2:])) if f.startswith("-I") and not f.startswith("-I/") else f for f in flags] +
-                           srcs + [rt, "-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-o", out + "/app"], capture_output=True, text=True, errors="replace")
+                           srcs + [rt, "-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "Accelerate", "-o", out + "/app"], capture_output=True, text=True, errors="replace")
         if r.returncode:
             res["why"] = errors(r.stderr)
             return res
