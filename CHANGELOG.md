@@ -7,6 +7,7 @@
 - One address for CPU and GPU: managed and pinned memory can hold pointers that kernels follow.
 - cuBLAS, cuFFT, cuRAND, and the much-used parts of Thrust and CUB.
 - Cooperative groups up to one block, votes at barriers, kernels with more than 31 arguments, pointers to pointers, simple base classes.
+- `cudaHostGetDevicePointer` gives an address the CPU can use too.
 - New warning C2M011 for kernels that return before a barrier.
 - HeCBench: 360 of 578 programs build without changes, up from 319.
 

@@ -421,6 +421,7 @@ cudaError_t symbol_copy(const void* symbol, size_t symbol_size, size_t offset, c
 void* symbol_address(const void* symbol, size_t symbol_size);
 /* for tools: every allocation, and raising an error as a failed launch would */
 void visit_memory(void (*f)(void* context, void* p, size_t size), void* context);
+bool cpu_sees_everything();
 void report_error(cudaError_t e);
 /* the id<MTLBuffer> behind a CUDA pointer, as an unretained void*, for mixing in your own Metal code */
 void* metal_buffer(const void* pointer, size_t* offset);

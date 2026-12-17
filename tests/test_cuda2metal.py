@@ -146,6 +146,21 @@ class SafeMode(unittest.TestCase):
         self.assertNotIn("c2m_guard", m)
 
 
+REGISTERED = """#include <cstdlib>
+__global__ void add(int* a) { a[threadIdx.x] += 1; }
+int main() {
+    int* h = nullptr; posix_memalign((void**)&h, 16384, 16384);
+    for (int i = 0; i < 64; ++i) h[i] = i;
+    cudaHostRegister(h, 16384, cudaHostRegisterMapped);
+    int* d = nullptr;
+    cudaHostGetDevicePointer((void**)&d, h, 0);
+    add<<<1, 64>>>(d);
+    cudaDeviceSynchronize();
+    return h[5] == 6 ? 0 : 9;
+}
+"""
+
+
 def check(src, *options, env=None):
     r = subprocess.run([sys.executable, "-m", "cuda2metal", "check", src] + list(options), capture_output=True, text=True, cwd=os.path.dirname(HERE), timeout=300, env=dict(os.environ, **(env or {})))
     return r.returncode, r.stdout, r.stderr
@@ -172,12 +187,37 @@ class Checker(unittest.TestCase):
     def test_libraries_on_the_cpu(self):
         self.cpu("libraries")
 
+    def test_registered_memory_on_the_cpu(self):
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/t.cu", HEAD + REGISTERED)
+            code, _, err = check(t + "/t.cu", "--cpu-only")
+        self.assertEqual(code, 0, err)
+        self.assertRegex(err, r"add +1 launches, +0 checked: ran on the CPU")
+
+    def test_memory_the_cpu_cannot_see(self):
+        """on some machines (virtual ones, say) the pages cannot be mapped at their GPU address"""
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/t.cu", HEAD + REGISTERED.replace("int* d = nullptr;", "int *d = nullptr, *e = nullptr; cudaMalloc(&e, 256); cudaFree(e); cudaMalloc(&e, 256); cudaMemset(e, 0, 256); add<<<1, 64>>>(e);"))
+            Project([t + "/t.cu"], t, ["--guard"], "app").translate().write(t + "/out")
+            f = t + "/out/c2m/c2m_runtime.mm"
+            text = open(f).read()
+            self.assertEqual(text.count("return mach_vm_remap("), 1)
+            write(f, text.replace("return mach_vm_remap(", "return false && mach_vm_remap("))
+            r = subprocess.run(["make", "-C", t + "/out", "app_check"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            r = subprocess.run([t + "/out/app_check"], capture_output=True, text=True, timeout=60, env=dict(os.environ, C2M_CPU_ONLY="1"))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stderr, r"add +2 launches, +0 checked: ran on the CPU")
+            r = subprocess.run([t + "/out/app_check"], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 9, r.stderr)
+            self.assertIn("not given to the GPU: the CPU cannot see", r.stderr)
+
     def test_return_before_a_barrier_never_reaches_the_gpu(self):
         with tempfile.TemporaryDirectory() as t:
             write(t + "/t.cu", HEAD + "__global__ void early(int* a, int n) { if ((int)threadIdx.x >= n) return; a[threadIdx.x] = 1; __syncthreads(); }\nint main() { int* a; cudaMalloc(&a, 256); early<<<1, 64>>>(a, 40); return cudaGetLastError() == cudaErrorLaunchFailure ? 0 : 9; }\n")
-            code, _, err = check(t + "/t.cu")
+            code, _, err = check(t + "/t.cu", *([] if GPU else ["--cpu-only"]))
         self.assertEqual(code, 0, err)
-        self.assertIn("not given to the GPU", err)
+        self.assertIn("not given to the GPU: some threads of a block had returned", err)
 
     @unittest.skipUnless(GPU, "needs an Apple GPU")
     def test_agreement(self):

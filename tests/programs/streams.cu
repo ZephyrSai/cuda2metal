@@ -53,6 +53,10 @@ int main() {
     OK(cudaFree(l1)); OK(cudaFreeHost(l2)); OK(cudaFree(l3));
     for (int i = 0; i < 300; ++i) { char* t; OK(cudaMalloc(&t, 1 + i * 997)); t[i * 997] = 7; OK(cudaMemset(t, 1, 1)); CHECK(t[0] == 1, "allocation %d", i); OK(cudaFree(t)); }   // addresses get reused
     std::vector<int> mine(5000, 4); OK(cudaHostRegister(mine.data(), mine.size() * 4, 0)); step<<<10, 100>>>(mine.data(), 2, 1, n); OK(cudaDeviceSynchronize()); CHECK(mine[999] == 9 && mine[1000] == 4, "registered memory %d %d", mine[999], mine[1000]); OK(cudaHostUnregister(mine.data()));
+    // registered memory through its GPU address; what lies next to it is not touched
+    std::vector<int> ours(5000, 4); int* view = nullptr; OK(cudaHostRegister(ours.data() + 100, 1000 * 4, cudaHostRegisterMapped)); OK(cudaHostGetDevicePointer((void**)&view, ours.data() + 100, 0));
+    step<<<10, 100>>>(view, 2, 1, 1000); OK(cudaDeviceSynchronize()); CHECK(ours[99] == 4 && ours[100] == 9 && ours[1099] == 9 && ours[1100] == 4, "registered memory through its GPU address %d %d %d %d", ours[99], ours[100], ours[1099], ours[1100]);
+    OK(cudaHostUnregister(ours.data() + 100)); CHECK(cudaHostUnregister(ours.data() + 100) == cudaErrorInvalidValue, "unregistered twice"); cudaGetLastError();
     CHECK(cudaMemset(c, 0, n * sizeof(int) + 1) == cudaErrorInvalidValue, "a memset past the end was accepted"); cudaGetLastError();
     int arg = 3; OK(cudaLaunchHostFunc(s1, on_host, &arg)); OK(cudaStreamSynchronize(s1)); CHECK(g_called == 3, "host function");
     // mistakes are reported, not ignored

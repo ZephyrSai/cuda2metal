@@ -337,6 +337,11 @@ bool before(const std::string& kernel, const launch& at, const std::function<voi
     s.active = false;
     const size_t n = (size_t)at.block.x * at.block.y * at.block.z;
     if (t.launches++ >= s.per_kernel || !n || n > 1024 || !at.grid.x || !at.grid.y || !at.grid.z) return !s.cpu_only;
+    if (!s.cpu_only && !cpu_sees_everything()) {
+        t.note = "not given to the GPU: the CPU cannot see all of its memory on this machine, so the kernel cannot be tried there first. Use --cpu-only";
+        report_error(cudaErrorLaunchFailure);
+        return false;
+    }
     if (!s.cpu_only) cudaDeviceSynchronize();
     struct Shadow { void *host, *gpu; size_t size; std::vector<char> saved; };           /* file-scope variables exist twice */
     std::vector<Shadow> shadows;
