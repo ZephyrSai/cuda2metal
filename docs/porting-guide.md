@@ -77,7 +77,7 @@ These headers are included and work without changes to your code:
 | cuBLAS (`cublas_v2.h`) | vector, matrix and batched routines in all four types, and mixed-precision `cublasGemmEx`, on Apple's Accelerate |
 | cuFFT (`cufft.h`) | any size, 1 to 3 dimensions, batches and strides, single and double |
 | cuRAND (`curand.h`, `curand_kernel.h`) | uniform and normal numbers on the host and in kernels. Not NVIDIA's sequences |
-| Thrust | vectors, the usual iterators, and about 60 algorithms |
+| Thrust | vectors, the usual iterators, and about 50 algorithms: sorting, scans, reductions, copying, searching. Not the set operations (`set_union`...), `merge_by_key`, `tabulate` or `binary_search` |
 | CUB | in kernels `BlockReduce`, `WarpReduce` and `BlockScan`; from the host `DeviceReduce`, `DeviceScan`, `DeviceRadixSort`, `DeviceSelect`, `DeviceSegmentedReduce` |
 | cooperative groups | blocks, tiles up to 32, reductions and scans. No barrier across the grid |
 
