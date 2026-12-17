@@ -66,7 +66,7 @@ If you still have an NVIDIA machine, save the CUDA version's outputs to files to
 
 **Do not build locks.** Threads of a SIMD group run in step. If one holds a lock while its neighbours spin on it, the compiler may have arranged things so that it can never let go. This is also why there is no emulation of 64-bit compare-and-swap here: the attempt froze the test machine.
 
-**Memory is one pool.** Memory from `cudaMalloc`, `cudaMallocManaged` and `cudaMallocHost` can be used by the CPU and the GPU through the same pointer. A `cudaMemcpy` is an ordinary copy and often unnecessary: once the port works, write into the buffer directly. Wait for the GPU (`cudaDeviceSynchronize`) before touching memory that a kernel is using. Only memory you allocated yourself and passed to `cudaHostRegister` has a separate GPU address.
+**Memory is one pool.** Memory from `cudaMalloc`, `cudaMallocManaged` and `cudaMallocHost` can be used by the CPU and the GPU through the same pointer. A `cudaMemcpy` is an ordinary copy and often unnecessary: once the port works, write into the buffer directly. Wait for the GPU (`cudaDeviceSynchronize`) before touching memory that a kernel is using. Memory you allocated yourself and passed to `cudaHostRegister` has two addresses: your own, for the CPU, and the one from `cudaHostGetDevicePointer`, which works on both sides. Store the second one if a kernel has to follow it from inside a struct.
 
 ## Libraries
 
