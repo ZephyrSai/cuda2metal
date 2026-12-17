@@ -1,0 +1,123 @@
+# Porting guide
+
+How CUDA's ideas map to Metal, where the two behave differently, and what to do about the parts a translator cannot decide for you.
+
+## The short version
+
+1. `cuda2metal scan my_project/` tells you what you are in for.
+2. `cuda2metal port my_project/ -o out/` writes the port. Read `out/PORTING.md`.
+3. Fix what it lists under "Needs a person".
+4. Compare results with the CUDA version on the same input before you change anything else.
+5. Then make it idiomatic and fast, one kernel at a time, comparing as you go.
+
+Step 4 is the one people skip. Save the CUDA version's outputs to files first, while you still have the NVIDIA machine.
+
+## The same thing under another name
+
+| CUDA | Metal | Notes |
+|---|---|---|
+| thread, warp, block, grid | thread, SIMD group, threadgroup, grid | a SIMD group is 32 wide on Apple GPUs, like a warp |
+| `__global__ void f(...)` | `kernel void f(...)` | |
+| `threadIdx` | `[[thread_position_in_threadgroup]]` | arguments, not globals: helpers that need them take them as parameters |
+| `blockIdx` | `[[threadgroup_position_in_grid]]` | |
+| `blockDim`, `gridDim` | `[[threads_per_threadgroup]]`, `[[threadgroups_per_grid]]` | |
+| `blockIdx.x * blockDim.x + threadIdx.x` | `[[thread_position_in_grid]]` | Metal has it ready-made |
+| global memory, `T*` | `device T*` | |
+| `__shared__` | `threadgroup` | 32 KB per block |
+| local variables, `T*` to them | `thread T*` | |
+| `__constant__` | `constant`, passed as an argument | a table with fixed contents can stay at file scope |
+| `__syncthreads()` | `threadgroup_barrier(mem_flags::mem_device \| mem_flags::mem_threadgroup)` | use only `mem_threadgroup` if the block shares nothing through global memory |
+| `__syncwarp()` | `simdgroup_barrier(...)` | |
+| `__shfl_down_sync(m, v, d)` | `simd_shuffle_down(v, d)` | differs at the edge: CUDA returns your own value, Metal leaves it undefined |
+| the warp reduction loop with `__shfl_xor_sync` | `simd_sum(v)`, `simd_max(v)`... | shorter and faster |
+| `__ballot_sync` | `simd_ballot` | |
+| `atomicAdd(p, v)` | `atomic_fetch_add_explicit((device atomic_int*)p, v, memory_order_relaxed)` | |
+| `sqrtf`, `expf`... | `sqrt`, `exp`... | in `precise::` and `fast::` versions |
+| `__sinf`, `__expf`... | `fast::sin`, `fast::exp`... | |
+| `float3` (12 bytes) | `packed_float3` | Metal's own `float3` takes 16 bytes |
+| `cudaMalloc` | `newBufferWithLength:options:` | shared storage: the CPU can read it without copying |
+| `cudaStream_t` | `MTLCommandQueue` | |
+| `cudaEvent_t` | `MTLSharedEvent`, or a command buffer's `GPUStartTime` and `GPUEndTime` | |
+| `cudaTextureObject_t` | `texture2d<float>` and `sampler` arguments | |
+
+`cuda2metal_device.h` defines the CUDA names in terms of the Metal ones, so translated code keeps its CUDA spelling. Replace it call by call whenever you like.
+
+## Where they behave differently
+
+**Pointers have a memory space.** A function taking `device float*` cannot be given a `thread float*`. cuda2metal prints one overload for each combination in use. If you write new helpers, decide early which memory they work on.
+
+**There are no writable globals.** `__device__` and `__constant__` variables become arguments that are passed down to whoever needs them.
+
+**The compiler is fast and loose by default.** `metal` assumes there are no NaNs or infinities and reorders arithmetic unless told not to. CUDA does not. Build with `-fno-fast-math` (the generated Makefile does), and turn fast math on later, kernel by kernel, if the results allow. For shaders compiled while the program runs, the setting is `MTLCompileOptions.mathMode`.
+
+**Subnormal floats become zero.** Adding 1e-38 to itself gives 0 on an Apple GPU and 2e-38 on an NVIDIA one. It matters for code that divides by tiny differences.
+
+**Constants like `0.5` are float.** In C++ they are double, so `x * 0.1` is computed in double and rounded back. Metal does it in float, which can change the last digit. With integers it can matter more: `n * 0.5` goes wrong above 16,777,216. `--strict-double` reproduces C++ exactly, slowly.
+
+**`double` does not exist.** The emulation in `cuda2metal_double.h` gives the right bits at 11 to 60 times the cost. Good for a few accumulators; for a hot loop, consider float with compensated summation, or a pair of floats.
+
+**Recursion compiles and gives wrong answers.** Apple's compiler accepts it. In a test, a recursive Fibonacci returned 1 for every input above 1. Use a loop and an array as the stack.
+
+**Shared memory is 32 KB, not 48 or more,** and the limit on threads per block drops below 1024 for kernels that use many registers. The runtime rebuilds the kernel for the block size you ask for and tells you if it cannot.
+
+**Memory is one pool.** The CPU and GPU share it, so a `cudaMemcpy` is an ordinary copy and often unnecessary. Once the port works, replace copy-in, compute, copy-out with `cudaMallocManaged` or with an `MTLBuffer` you fill in place.
+
+**Pointers inside memory.** Pointers from `cudaMalloc` are real GPU addresses and can be stored anywhere, including in other GPU memory. Pointers from `cudaMallocManaged` are CPU addresses. They are converted when they are kernel arguments, also inside a struct passed by value, but not when they sit in memory a kernel reads.
+
+## Libraries
+
+cuda2metal does not translate library calls. The nearest thing on a Mac:
+
+| CUDA | Closest on Apple platforms |
+|---|---|
+| cuBLAS | `MPSMatrixMultiplication`, MPSGraph, or Accelerate's BLAS on the CPU, which needs no copy |
+| cuFFT | MPSGraph's Fourier transform operations, or vDSP on the CPU |
+| cuRAND | `MPSMatrixRandom`, or a small generator in the kernel |
+| cuSOLVER | `MPSMatrixDecompositionLU` and `...Cholesky`, or LAPACK in Accelerate |
+| cuSPARSE | Accelerate's sparse solvers, on the CPU |
+| cuDNN | MPSGraph, MLX, Core ML |
+| NPP | Metal Performance Shaders image filters, vImage |
+| Thrust, CUB | no equivalent. Reductions and prefix sums are short: see [tests/programs/algorithms.cu](../tests/programs/algorithms.cu) |
+| OptiX | Metal's ray tracing API |
+| NCCL, GPUDirect | none: a Mac has one GPU |
+
+## Calling the kernels from Swift
+
+`PORTING.md` lists the buffer slot of every argument. The `.metal` files do not need the C++ runtime:
+
+```swift
+let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "vector_add")!)
+encoder.setComputePipelineState(pipeline)
+encoder.setBuffer(a, offset: 0, index: 0)
+encoder.setBuffer(b, offset: 0, index: 1)
+encoder.setBuffer(c, offset: 0, index: 2)
+var n = Int32(count)
+encoder.setBytes(&n, length: 4, index: 3)
+// vector_add<<<(n + 255) / 256, 256>>>(a, b, c, n)
+encoder.dispatchThreadgroups(MTLSize(width: (count + 255) / 256, height: 1, depth: 1),
+                             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+```
+
+Set the `-fno-fast-math` equivalent in Xcode under Metal Compiler, Math Mode: Safe. Structs holding pointers need the memory they point to made resident with `useResource` or an `MTLResidencySet`.
+
+To mix your own Metal code with the C++ runtime, `c2m::metal_buffer(pointer, &offset)` returns the `MTLBuffer` behind any CUDA pointer.
+
+## Making it fast
+
+In the order that usually pays:
+
+1. **Remove copies.** See "Memory is one pool" above.
+2. **Compute shared values once.** CUDA code often recomputes per-frame values in every block because it is cheap there. One small kernel that writes them to a buffer can beat any tuning of the big one.
+3. **Use the whole-SIMD-group functions:** `simd_sum` instead of shuffle loops.
+4. **Narrow the barriers** to `mem_threadgroup` where that is all the block shares.
+5. **Use `half`** where 11 bits of precision are enough. It needs half the registers and half the memory traffic.
+6. **Try larger blocks** for kernels that were tuned for an NVIDIA card's cache, and smaller ones if `C2M_TRACE=1` shows the thread limit dropping.
+
+Measure with `cudaEventElapsedTime`, which reads the GPU's own clock, or with Xcode's Metal debugger, which works on the generated code as on any other.
+
+## Checking the result
+
+- Set `C2M_TRACE=1` to see every kernel built and launched.
+- Set `MTL_SHADER_VALIDATION=1` to have Metal catch reads and writes outside buffers.
+- Check `cudaGetLastError()` after launches: a launch that fails leaves memory unchanged, and zeros can look like a result.
+- Compare with the CUDA version's saved outputs. Expect differences in the last one or two digits of `float` results and treat anything larger as a bug until you can explain it.

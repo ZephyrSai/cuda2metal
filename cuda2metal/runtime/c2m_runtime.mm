@@ -1,0 +1,847 @@
+/* The CUDA runtime API on Metal. Part of cuda2metal (MIT License). Build with -fobjc-arc, link Metal and Foundation.
+ *
+ * How it maps:
+ *   cudaMalloc         an MTLBuffer in shared storage; the pointer returned is its gpuAddress
+ *   kernel launch      one dispatchThreadgroups in a serial compute encoder of the stream's command buffer
+ *   stream             an MTLCommandQueue plus an MTLSharedEvent whose value counts committed command buffers
+ *   cudaEvent          a (stream, value) pair; times come from the command buffer's GPUEndTime
+ *   default stream     waits for, and is waited on by, every other stream (CUDA's legacy behaviour)
+ *
+ * Environment: C2M_LIBRARY_PATH  extra folder to look for .metallib/.metal files in
+ *              C2M_TRACE=1       print every launch and every compiled kernel */
+#import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#include <mach-o/dyld.h>
+#include <mach/mach_time.h>
+
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "cuda_runtime.h"
+
+#if !__has_feature(objc_arc)
+#error "compile c2m_runtime.mm with -fobjc-arc"
+#endif
+
+/* ------------------------------------------------------------------ state */
+struct c2mStream {
+    id<MTLCommandQueue> queue;
+    id<MTLSharedEvent> done;                 /* signalled with the number of each finished command buffer */
+    id<MTLCommandBuffer> open, last;         /* being recorded; most recently committed */
+    id<MTLComputeCommandEncoder> compute;
+    id<MTLBlitCommandEncoder> blit;
+    uint64_t committed = 0;
+    int recorded = 0;
+};
+struct c2mEvent {
+    c2mStream* stream = nullptr;
+    uint64_t value = 0;
+    id<MTLCommandBuffer> cb;
+    double cpu_time = 0;                     /* used when the stream was idle at the time of the record */
+    bool recorded = false;
+};
+struct c2mArray {
+    id<MTLTexture> tex;
+    cudaChannelFormatDesc desc;
+    size_t width, height, depth, elem;
+};
+
+namespace {
+
+struct Alloc { id<MTLBuffer> buf; uint64_t base; size_t size; size_t pad; };
+struct Symbol { id<MTLBuffer> buf; size_t size; };
+/* layout shared with c2m_texture in cuda2metal_device.h */
+struct TextureRecord { MTLResourceID tex; MTLResourceID sampler; uint64_t linear; uint32_t format, normalized_read, width, height, border, channels, pad[2]; };
+struct TextureEntry { id<MTLBuffer> record; id<MTLTexture> tex; id<MTLSamplerState> sampler; };
+
+struct Context {
+    std::recursive_mutex mu;
+    id<MTLDevice> device;
+    id<MTLResidencySet> resident;
+    std::map<uint64_t, Alloc> by_gpu, by_cpu;           /* keyed by base address */
+    std::unordered_map<const void*, Symbol> symbols;
+    std::unordered_map<std::string, id<MTLLibrary>> libraries;
+    std::map<uint64_t, TextureEntry> textures;
+    std::vector<c2mStream*> streams;                    /* [0] is the default stream */
+    cudaError_t last_error = cudaSuccess;
+    bool trace = false;
+    size_t allocated = 0;
+};
+
+Context* ctx() {
+    static Context* c = [] {
+        Context* x = new Context;
+        x->device = MTLCreateSystemDefaultDevice();
+        x->trace = getenv("C2M_TRACE") != nullptr;
+        if (!x->device) { fprintf(stderr, "cuda2metal: no Metal device\n"); return x; }
+        MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+        NSError* e = nil;
+        x->resident = [x->device newResidencySetWithDescriptor:d error:&e];
+        return x;
+    }();
+    return c;
+}
+
+cudaError_t fail(cudaError_t e) { if (e != cudaSuccess) ctx()->last_error = e; return e; }
+
+c2mStream* make_stream() {
+    Context* c = ctx();
+    c2mStream* s = new c2mStream;
+    MTLCommandQueueDescriptor* qd = [MTLCommandQueueDescriptor new];
+    qd.maxCommandBufferCount = 256;
+    /* printf in kernels: Metal's shader logging, printed as-is */
+    MTLLogStateDescriptor* ld = [MTLLogStateDescriptor new];
+    ld.level = MTLLogLevelDebug;
+    ld.bufferSize = 4 << 20;
+    NSError* e = nil;
+    id<MTLLogState> log = [c->device newLogStateWithDescriptor:ld error:&e];
+    if (log) {
+        [log addLogHandler:^(NSString*, NSString*, MTLLogLevel, NSString* message) {
+            fputs(message.UTF8String, stdout);
+            fflush(stdout);
+        }];
+        qd.logState = log;
+    }
+    s->queue = [c->device newCommandQueueWithDescriptor:qd];
+    s->done = [c->device newSharedEvent];
+    if (c->resident) [s->queue addResidencySet:c->resident];
+    c->streams.push_back(s);
+    return s;
+}
+c2mStream* stream_of(cudaStream_t s) {
+    Context* c = ctx();
+    if (c->streams.empty()) make_stream();
+    return s ? s : c->streams[0];
+}
+bool known_stream(cudaStream_t s) {
+    if (!s) return true;
+    for (c2mStream* t : ctx()->streams) if (t == s) return true;
+    return false;
+}
+
+void end_encoders(c2mStream* s) {
+    if (s->compute) { [s->compute endEncoding]; s->compute = nil; }
+    if (s->blit) { [s->blit endEncoding]; s->blit = nil; }
+}
+void commit(c2mStream* s) {
+    if (!s->open) return;
+    end_encoders(s);
+    s->committed++;
+    [s->open encodeSignalEvent:s->done value:s->committed];
+    [s->open commit];
+    s->last = s->open;
+    s->open = nil;
+    s->recorded = 0;
+}
+bool busy(c2mStream* s) { return s->open || (s->last && s->last.status < MTLCommandBufferStatusCompleted); }
+
+/* wait for everything in a stream and turn a GPU fault into a CUDA error */
+cudaError_t drain(c2mStream* s) {
+    commit(s);
+    if (!s->last) return cudaSuccess;
+    [s->last waitUntilCompleted];
+    cudaError_t r = cudaSuccess;
+    if (s->last.status == MTLCommandBufferStatusError) {
+        NSError* e = s->last.error;
+        fprintf(stderr, "cuda2metal: GPU error: %s\n", e.localizedDescription.UTF8String);
+        r = e.code == MTLCommandBufferErrorTimeout ? cudaErrorLaunchTimeout
+          : e.code == MTLCommandBufferErrorPageFault ? cudaErrorIllegalAddress
+          : e.code == MTLCommandBufferErrorOutOfMemory ? cudaErrorMemoryAllocation : cudaErrorLaunchFailure;
+    }
+    s->last = nil;
+    return r;
+}
+cudaError_t drain_all() {
+    cudaError_t r = cudaSuccess;
+    for (c2mStream* s : ctx()->streams) { cudaError_t e = drain(s); if (r == cudaSuccess) r = e; }
+    return fail(r);
+}
+
+/* the command buffer to record into, after ordering against the streams this one must wait for */
+id<MTLCommandBuffer> recording(c2mStream* s) {
+    Context* c = ctx();
+    std::vector<c2mStream*> before;
+    if (s == c->streams[0]) { for (size_t i = 1; i < c->streams.size(); ++i) if (busy(c->streams[i])) before.push_back(c->streams[i]); }
+    else if (busy(c->streams[0])) before.push_back(c->streams[0]);
+    for (c2mStream* o : before) commit(o);
+    if (!before.empty()) commit(s);
+    if (!s->open) {
+        s->open = [s->queue commandBuffer];
+        for (c2mStream* o : before) [s->open encodeWaitForEvent:o->done value:o->committed];
+    }
+    return s->open;
+}
+id<MTLComputeCommandEncoder> compute(c2mStream* s) {
+    id<MTLCommandBuffer> cb = recording(s);
+    if (s->blit) end_encoders(s);
+    if (!s->compute) s->compute = [cb computeCommandEncoder];
+    return s->compute;
+}
+id<MTLBlitCommandEncoder> blit(c2mStream* s) {
+    id<MTLCommandBuffer> cb = recording(s);
+    if (s->compute) end_encoders(s);
+    if (!s->blit) s->blit = [cb blitCommandEncoder];
+    return s->blit;
+}
+/* start work early when the stream is idle; batch small launches when it is not */
+void recorded(c2mStream* s) {
+    s->recorded++;
+    const bool idle = !s->last || s->last.status >= MTLCommandBufferStatusCompleted;
+    if (idle || s->recorded >= 64) commit(s);
+}
+
+/* ------------------------------------------------------------------ memory */
+Alloc* find_in(std::map<uint64_t, Alloc>& m, uint64_t a) {
+    auto it = m.upper_bound(a);
+    if (it == m.begin()) return nullptr;
+    --it;
+    return a < it->second.base + it->second.size + it->second.pad ? &it->second : nullptr;
+}
+struct Where { id<MTLBuffer> buf; size_t offset; bool gpu; };
+/* GPU addresses win: a CPU pointer is only recognised if it came from cudaMallocManaged/cudaMallocHost/cudaHostRegister */
+bool locate(const void* p, Where* w) {
+    const uint64_t a = (uint64_t)p;
+    if (Alloc* g = find_in(ctx()->by_gpu, a)) { *w = {g->buf, (size_t)(a - g->base), true}; return true; }
+    if (Alloc* h = find_in(ctx()->by_cpu, a)) { *w = {h->buf, (size_t)(a - h->base), false}; return true; }
+    return false;
+}
+/* a CPU view of any pointer */
+char* cpu(const void* p) {
+    Where w;
+    if (locate(p, &w) && w.gpu) return (char*)w.buf.contents + w.offset;
+    return (char*)p;
+}
+uint64_t gpu(const void* p) {
+    Where w;
+    if (p && locate(p, &w)) return w.buf.gpuAddress + w.offset;
+    return (uint64_t)p;
+}
+void make_resident(id<MTLBuffer> b) {
+    Context* c = ctx();
+    if (c->resident) { [c->resident addAllocation:b]; [c->resident commit]; }
+}
+cudaError_t allocate(void** out, size_t size, bool host_visible) {
+    Context* c = ctx();
+    *out = nullptr;
+    if (!c->device) return fail(cudaErrorNoDevice);
+    if (size == 0) return cudaSuccess;
+    id<MTLBuffer> b = size <= c->device.maxBufferLength ? [c->device newBufferWithLength:size options:MTLResourceStorageModeShared] : nil;
+    if (!b) return fail(cudaErrorMemoryAllocation);
+    make_resident(b);
+    c->allocated += size;
+    const Alloc g = {b, b.gpuAddress, size, 0}, h = {b, (uint64_t)b.contents, size, 0};
+    if (host_visible) { c->by_cpu[h.base] = h; *out = b.contents; }
+    else { c->by_gpu[g.base] = g; *out = (void*)b.gpuAddress; }
+    return cudaSuccess;
+}
+cudaError_t release(void* p) {
+    if (!p) return cudaSuccess;
+    Context* c = ctx();
+    std::map<uint64_t, Alloc>* m = &c->by_gpu;
+    auto it = m->find((uint64_t)p);
+    if (it == m->end()) { m = &c->by_cpu; it = m->find((uint64_t)p); }
+    if (it == m->end()) return fail(cudaErrorInvalidDevicePointer);
+    const cudaError_t e = drain_all();
+    if (c->resident) { [c->resident removeAllocation:it->second.buf]; [c->resident commit]; }
+    c->allocated -= it->second.size;
+    m->erase(it);
+    return e;
+}
+
+double now() {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * tb.numer / tb.denom * 1e-9;
+}
+
+/* ------------------------------------------------------------------ kernels */
+NSString* read_source(NSString* path) {
+    NSString* s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    if (!s) return nil;
+    /* runtime compilation has no include path, so paste in the headers that sit next to the file */
+    NSMutableString* out = [NSMutableString string];
+    NSMutableSet* seen = [NSMutableSet set];
+    __block void (^paste)(NSString*, NSString*);
+    void (^impl)(NSString*, NSString*) = ^(NSString* text, NSString* dir) {
+        for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
+            NSString* t = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if ([t hasPrefix:@"#include \""]) {
+                NSString* name = [[t substringFromIndex:10] componentsSeparatedByString:@"\""][0];
+                if ([seen containsObject:name]) continue;
+                for (NSString* d in @[dir, [dir stringByAppendingPathComponent:@"c2m"]]) {
+                    NSString* inc = [NSString stringWithContentsOfFile:[d stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil];
+                    if (inc) { [seen addObject:name]; paste(inc, dir); break; }
+                }
+                continue;
+            }
+            if ([t isEqualToString:@"#pragma once"]) continue;
+            [out appendString:line];
+            [out appendString:@"\n"];
+        }
+    };
+    paste = impl;
+    impl(s, path.stringByDeletingLastPathComponent);
+    paste = nil;
+    return out;
+}
+
+id<MTLLibrary> load_library(const std::string& name) {
+    Context* c = ctx();
+    auto hit = c->libraries.find(name);
+    if (hit != c->libraries.end()) return hit->second;
+    NSMutableArray<NSString*>* dirs = [NSMutableArray array];
+    if (const char* p = getenv("C2M_LIBRARY_PATH")) [dirs addObject:@(p)];
+    char exe[4096]; uint32_t n = sizeof exe;
+    if (_NSGetExecutablePath(exe, &n) == 0) [dirs addObject:[@(exe).stringByResolvingSymlinksInPath stringByDeletingLastPathComponent]];
+    if (NSBundle.mainBundle.resourcePath) [dirs addObject:NSBundle.mainBundle.resourcePath];
+    [dirs addObject:NSFileManager.defaultManager.currentDirectoryPath];
+    id<MTLLibrary> lib = nil;
+    NSError* e = nil;
+    for (NSString* d in dirs) {
+        NSString* base = [d stringByAppendingPathComponent:@(name.c_str())];
+        NSString *bin = [base stringByAppendingString:@".metallib"], *src = [base stringByAppendingString:@".metal"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:bin]) {
+            lib = [c->device newLibraryWithURL:[NSURL fileURLWithPath:bin] error:&e];
+        } else if ([NSFileManager.defaultManager fileExistsAtPath:src]) {
+            MTLCompileOptions* o = [MTLCompileOptions new];
+            o.languageVersion = MTLLanguageVersion3_2;
+            o.mathMode = MTLMathModeSafe;      /* CUDA keeps NaN, infinities and evaluation order by default */
+            o.enableLogging = YES;
+            lib = [c->device newLibraryWithSource:read_source(src) options:o error:&e];
+        } else continue;
+        if (!lib) fprintf(stderr, "cuda2metal: cannot load %s: %s\n", base.UTF8String, e.localizedDescription.UTF8String);
+        break;
+    }
+    if (!lib && !e) fprintf(stderr, "cuda2metal: %s.metallib not found next to the program, in its bundle or in C2M_LIBRARY_PATH\n", name.c_str());
+    c->libraries[name] = lib;
+    return lib;
+}
+
+struct KernelState {
+    id<MTLFunction> fn;
+    id<MTLComputePipelineState> pso;
+    std::map<uint64_t, id<MTLComputePipelineState>> big;     /* rebuilt for blocks larger than the default pipeline allows */
+    bool failed = false;
+};
+
+}  // namespace
+
+#define LOCK std::lock_guard<std::recursive_mutex> lock_(ctx()->mu)
+
+namespace c2m {
+
+void kernel::run(const launch& at, const arg* args, unsigned n) {
+    LOCK;
+    @autoreleasepool {
+        Context* c = ctx();
+        KernelState* k = (KernelState*)state_;
+        if (!k) {
+            state_ = k = new KernelState;
+            id<MTLLibrary> lib = load_library(library_);
+            NSError* e = nil;
+            if (lib) k->fn = [lib newFunctionWithName:@(function_.c_str())];
+            if (k->fn) k->pso = [c->device newComputePipelineStateWithFunction:k->fn error:&e];
+            k->failed = !k->pso;
+            if (lib && k->failed) fprintf(stderr, "cuda2metal: kernel %s: %s\n", function_.c_str(), k->fn ? e.localizedDescription.UTF8String : "not in the library");
+            if (c->trace && k->pso) fprintf(stderr, "[c2m] built %s (max %lu threads per block, SIMD width %lu)\n", function_.c_str(),
+                                            (unsigned long)k->pso.maxTotalThreadsPerThreadgroup, (unsigned long)k->pso.threadExecutionWidth);
+        }
+        if (k->failed) { fail(cudaErrorInvalidKernelImage); return; }
+        const size_t threads = (size_t)at.block.x * at.block.y * at.block.z;
+        if (!threads || threads > 1024 || !at.grid.x || !at.grid.y || !at.grid.z) { fail(cudaErrorInvalidConfiguration); return; }
+        if (!known_stream(at.stream)) { fail(cudaErrorInvalidResourceHandle); return; }
+        id<MTLComputePipelineState> pso = k->pso;
+        if (threads > pso.maxTotalThreadsPerThreadgroup) {
+            __strong id<MTLComputePipelineState>& big = k->big[threads];
+            if (!big) {
+                MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+                d.computeFunction = k->fn;
+                d.maxTotalThreadsPerThreadgroup = threads;
+                big = [c->device newComputePipelineStateWithDescriptor:d options:0 reflection:nil error:nil];
+            }
+            if (!big) {
+                fprintf(stderr, "cuda2metal: kernel %s needs too many registers for %zu threads per block (limit %lu)\n", function_.c_str(), threads,
+                        (unsigned long)pso.maxTotalThreadsPerThreadgroup);
+                fail(cudaErrorLaunchOutOfResources);
+                return;
+            }
+            pso = big;
+        }
+        if (at.shared + pso.staticThreadgroupMemoryLength > c->device.maxThreadgroupMemoryLength) {
+            fprintf(stderr, "cuda2metal: kernel %s wants %zu bytes of shared memory per block, Apple GPUs have %lu\n", function_.c_str(),
+                    at.shared + (size_t)pso.staticThreadgroupMemoryLength, (unsigned long)c->device.maxThreadgroupMemoryLength);
+            fail(cudaErrorInvalidConfiguration);
+            return;
+        }
+        /* resolve every argument before recording anything, so a bad pointer leaves the stream untouched */
+        std::vector<Where> where(n);
+        for (unsigned i = 0; i < n; ++i) {
+            if (args[i].kind == arg::pointer && args[i].p && !locate(args[i].p, &where[i])) {
+                fprintf(stderr, "cuda2metal: argument %u of %s (%p) is not device memory; allocate it with cudaMalloc, cudaMallocManaged or cudaMallocHost\n", i + 1, function_.c_str(), args[i].p);
+                fail(cudaErrorIllegalAddress);
+                return;
+            }
+        }
+        c2mStream* s = stream_of(at.stream);
+        id<MTLComputeCommandEncoder> x = compute(s);
+        [x setComputePipelineState:pso];
+        for (unsigned i = 0; i < n; ++i) {
+            const arg& a = args[i];
+            if (a.kind == arg::pointer) [x setBuffer:a.p ? where[i].buf : nil offset:a.p ? where[i].offset : 0 atIndex:i];
+            else if (a.kind == arg::symbol) { size_t off; [x setBuffer:(__bridge id<MTLBuffer>)metal_buffer(symbol_address(a.p, a.size), &off) offset:0 atIndex:i]; }
+            else if (a.n_pointer_fields) {
+                std::vector<char> copy((const char*)a.p, (const char*)a.p + a.size);
+                for (unsigned f = 0; f < a.n_pointer_fields; ++f) {
+                    void* q; memcpy(&q, &copy[a.pointer_fields[f]], 8);
+                    const uint64_t g = gpu(q); memcpy(&copy[a.pointer_fields[f]], &g, 8);
+                }
+                [x setBytes:copy.data() length:copy.size() atIndex:i];
+            } else if (a.size <= 4096) [x setBytes:a.p length:a.size atIndex:i];
+            else [x setBuffer:[c->device newBufferWithBytes:a.p length:a.size options:MTLResourceStorageModeShared] offset:0 atIndex:i];
+        }
+        if (at.shared) [x setThreadgroupMemoryLength:(at.shared + 15) & ~(size_t)15 atIndex:0];
+        [x dispatchThreadgroups:MTLSizeMake(at.grid.x, at.grid.y, at.grid.z) threadsPerThreadgroup:MTLSizeMake(at.block.x, at.block.y, at.block.z)];
+        if (c->trace) fprintf(stderr, "[c2m] %s <<<(%u,%u,%u), (%u,%u,%u), %zu>>>\n", function_.c_str(), at.grid.x, at.grid.y, at.grid.z, at.block.x, at.block.y, at.block.z, at.shared);
+        recorded(s);
+    }
+}
+
+/* __constant__/__device__ variables live in a buffer created from the variable's initial value */
+void* symbol_address(const void* symbol, size_t size) {
+    LOCK;
+    Context* c = ctx();
+    auto it = c->symbols.find(symbol);
+    if (it == c->symbols.end()) {
+        void* p;
+        if (allocate(&p, size, false) != cudaSuccess) return nullptr;
+        memcpy(cpu(p), symbol, size);
+        Where w; locate(p, &w);
+        it = c->symbols.emplace(symbol, Symbol{w.buf, size}).first;
+    }
+    return (void*)it->second.buf.gpuAddress;
+}
+cudaError_t symbol_copy(const void* symbol, size_t size, size_t offset, const void* src, void* dst, size_t n) {
+    LOCK;
+    if (offset + n > size) return fail(cudaErrorInvalidValue);
+    char* p = (char*)symbol_address(symbol, size);
+    if (!p) return fail(cudaErrorInvalidSymbol);
+    const cudaError_t e = drain_all();
+    if (src) memcpy(cpu(p) + offset, cpu(src), n); else memcpy(cpu(dst), cpu(p) + offset, n);
+    return e;
+}
+void* metal_buffer(const void* p, size_t* offset) {
+    LOCK;
+    Where w;
+    if (!p || !locate(p, &w)) return nullptr;
+    if (offset) *offset = w.offset;
+    return (__bridge void*)w.buf;
+}
+
+}  // namespace c2m
+
+/* ------------------------------------------------------------------ memory API */
+cudaError_t cudaMalloc(void** p, size_t n) { LOCK; if (!p) return fail(cudaErrorInvalidValue); return allocate(p, n, false); }
+cudaError_t cudaMallocManaged(void** p, size_t n, unsigned) { LOCK; if (!p || !n) return fail(cudaErrorInvalidValue); return allocate(p, n, true); }
+cudaError_t cudaHostAlloc(void** p, size_t n, unsigned) { LOCK; if (!p) return fail(cudaErrorInvalidValue); return allocate(p, n, true); }
+cudaError_t cudaFree(void* p) { LOCK; return release(p); }
+cudaError_t cudaFreeHost(void* p) { LOCK; return release(p); }
+cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned) {
+    LOCK;
+    Where w;
+    if (!d || !locate(h, &w)) return fail(cudaErrorInvalidValue);
+    /* register the GPU side too, so the result works in every other call */
+    Context* c = ctx();
+    c->by_gpu[w.buf.gpuAddress] = {w.buf, w.buf.gpuAddress, w.buf.length, 0};
+    *d = (void*)(w.buf.gpuAddress + w.offset);
+    return cudaSuccess;
+}
+cudaError_t cudaHostRegister(void* p, size_t n, unsigned) {
+    LOCK;
+    Context* c = ctx();
+    const uint64_t page = (uint64_t)getpagesize(), a = (uint64_t)p, lo = a & ~(page - 1), hi = (a + n + page - 1) & ~(page - 1);
+    id<MTLBuffer> b = [c->device newBufferWithBytesNoCopy:(void*)lo length:hi - lo options:MTLResourceStorageModeShared deallocator:nil];
+    if (!b) return fail(cudaErrorInvalidValue);
+    make_resident(b);
+    c->by_cpu[lo] = {b, lo, (size_t)(hi - lo), 0};
+    return cudaSuccess;
+}
+cudaError_t cudaHostUnregister(void* p) {
+    LOCK;
+    const uint64_t page = (uint64_t)getpagesize();
+    drain_all();
+    return ctx()->by_cpu.erase((uint64_t)p & ~(page - 1)) ? cudaSuccess : fail(cudaErrorInvalidValue);
+}
+cudaError_t cudaMallocPitch(void** p, size_t* pitch, size_t w, size_t h) { *pitch = (w + 255) & ~(size_t)255; return cudaMalloc(p, *pitch * h); }
+
+static cudaError_t copy(void* d, const void* s, size_t n, c2mStream* st, bool async) {
+    if (!n) return cudaSuccess;
+    if (!d || !s) return fail(cudaErrorInvalidValue);
+    Where wd, ws;
+    const bool bd = locate(d, &wd), bs = locate(s, &ws);
+    if ((bd && wd.offset + n > wd.buf.length) || (bs && ws.offset + n > ws.buf.length)) return fail(cudaErrorInvalidValue);
+    if (async && bd && bs && wd.buf != ws.buf) {
+        [blit(st) copyFromBuffer:ws.buf sourceOffset:ws.offset toBuffer:wd.buf destinationOffset:wd.offset size:n];
+        recorded(st);
+        return cudaSuccess;
+    }
+    const cudaError_t e = async ? fail(drain(st)) : drain_all();
+    memmove(cpu(d), cpu(s), n);
+    return e;
+}
+cudaError_t cudaMemcpy(void* d, const void* s, size_t n, enum cudaMemcpyKind) { LOCK; @autoreleasepool { return copy(d, s, n, stream_of(0), false); } }
+cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, enum cudaMemcpyKind, cudaStream_t st) {
+    LOCK;
+    if (!known_stream(st)) return fail(cudaErrorInvalidResourceHandle);
+    @autoreleasepool { return copy(d, s, n, stream_of(st), true); }
+}
+cudaError_t cudaMemcpy2D(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, enum cudaMemcpyKind) {
+    LOCK;
+    if (w > dp || w > sp) return fail(cudaErrorInvalidPitchValue);
+    const cudaError_t e = drain_all();
+    for (size_t y = 0; y < h; ++y) memmove(cpu(d) + y * dp, cpu(s) + y * sp, w);
+    return e;
+}
+cudaError_t cudaMemcpy2DAsync(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, enum cudaMemcpyKind k, cudaStream_t) { return cudaMemcpy2D(d, dp, s, sp, w, h, k); }
+cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t st) {
+    LOCK;
+    if (!n) return cudaSuccess;
+    Where w;
+    if (!known_stream(st)) return fail(cudaErrorInvalidResourceHandle);
+    if (!p || !locate(p, &w) || w.offset + n > w.buf.length) return fail(cudaErrorInvalidValue);
+    @autoreleasepool {
+        c2mStream* s = stream_of(st);
+        bool any = false;
+        for (c2mStream* t : ctx()->streams) any |= busy(t);
+        if (!any) { memset((char*)w.buf.contents + w.offset, v, n); return cudaSuccess; }
+        [blit(s) fillBuffer:w.buf range:NSMakeRange(w.offset, n) value:(uint8_t)v];
+        recorded(s);
+    }
+    return cudaSuccess;
+}
+cudaError_t cudaMemset(void* p, int v, size_t n) { return cudaMemsetAsync(p, v, n, 0); }
+cudaError_t cudaMemset2D(void* p, size_t pitch, int v, size_t w, size_t h) {
+    LOCK;
+    const cudaError_t e = drain_all();
+    for (size_t y = 0; y < h; ++y) memset(cpu(p) + y * pitch, v, w);
+    return e;
+}
+cudaError_t cudaMemGetInfo(size_t* f, size_t* t) {
+    LOCK;
+    Context* c = ctx();
+    const size_t total = c->device.recommendedMaxWorkingSetSize;
+    if (t) *t = total;
+    if (f) *f = total > c->allocated ? total - c->allocated : 0;
+    return cudaSuccess;
+}
+cudaError_t cudaMemPrefetchAsync(const void*, size_t, int, cudaStream_t) { return cudaSuccess; }   /* one memory: nothing to move */
+cudaError_t cudaMemAdvise(const void*, size_t, enum cudaMemoryAdvise, int) { return cudaSuccess; }
+
+/* ------------------------------------------------------------------ device API */
+static int gpu_cores() {
+    static int n = [] {
+        int v = 0;
+        io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+        if (s) {
+            if (CFTypeRef p = IORegistryEntryCreateCFProperty(s, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0)) {
+                if (CFGetTypeID(p) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)p, kCFNumberIntType, &v);
+                CFRelease(p);
+            }
+            IOObjectRelease(s);
+        }
+        return v > 0 ? v : 8;
+    }();
+    return n;
+}
+cudaError_t cudaDeviceSynchronize(void) { LOCK; return drain_all(); }
+cudaError_t cudaDeviceReset(void) { LOCK; return drain_all(); }
+cudaError_t cudaSetDevice(int d) { return d == 0 ? cudaSuccess : fail(cudaErrorInvalidDevice); }
+cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
+cudaError_t cudaGetDeviceCount(int* n) { *n = ctx()->device ? 1 : 0; return *n ? cudaSuccess : fail(cudaErrorNoDevice); }
+cudaError_t cudaSetDeviceFlags(unsigned) { return cudaSuccess; }
+cudaError_t cudaDeviceSetCacheConfig(enum cudaFuncCache) { return cudaSuccess; }
+cudaError_t cudaDeviceCanAccessPeer(int* can, int, int) { *can = 0; return cudaSuccess; }
+cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp* p, int d) {
+    Context* c = ctx();
+    if (d != 0 || !c->device) return fail(cudaErrorInvalidDevice);
+    memset(p, 0, sizeof *p);
+    snprintf(p->name, sizeof p->name, "%s", c->device.name.UTF8String);
+    p->totalGlobalMem = c->device.recommendedMaxWorkingSetSize;
+    p->sharedMemPerBlock = p->sharedMemPerBlockOptin = p->sharedMemPerMultiprocessor = c->device.maxThreadgroupMemoryLength;
+    p->totalConstMem = 65536;
+    p->warpSize = 32;
+    p->maxThreadsPerBlock = p->maxThreadsDim[0] = p->maxThreadsDim[1] = p->maxThreadsDim[2] = 1024;
+    p->maxGridSize[0] = INT_MAX; p->maxGridSize[1] = p->maxGridSize[2] = 65535;
+    p->major = 8; p->minor = 0;
+    p->multiProcessorCount = gpu_cores();
+    p->maxThreadsPerMultiProcessor = 1024;
+    p->integrated = p->canMapHostMemory = p->concurrentKernels = p->unifiedAddressing = p->managedMemory = 1;
+    p->maxTexture1D = p->maxTexture2D[0] = p->maxTexture2D[1] = 16384;
+    p->maxTexture3D[0] = p->maxTexture3D[1] = p->maxTexture3D[2] = 2048;
+    p->textureAlignment = 256;
+    return cudaSuccess;
+}
+cudaError_t cudaDeviceGetAttribute(int* v, enum cudaDeviceAttr a, int d) {
+    cudaDeviceProp p;
+    if (cudaError_t e = cudaGetDeviceProperties(&p, d)) return e;
+    switch (a) {
+        case cudaDevAttrMaxThreadsPerBlock: case cudaDevAttrMaxBlockDimX: case cudaDevAttrMaxBlockDimY: case cudaDevAttrMaxBlockDimZ: *v = 1024; break;
+        case cudaDevAttrMaxGridDimX: *v = INT_MAX; break;
+        case cudaDevAttrMaxGridDimY: case cudaDevAttrMaxGridDimZ: *v = 65535; break;
+        case cudaDevAttrMaxSharedMemoryPerBlock: case cudaDevAttrMaxSharedMemoryPerBlockOptin: *v = (int)p.sharedMemPerBlock; break;
+        case cudaDevAttrTotalConstantMemory: *v = 65536; break;
+        case cudaDevAttrWarpSize: *v = 32; break;
+        case cudaDevAttrMultiProcessorCount: *v = p.multiProcessorCount; break;
+        case cudaDevAttrComputeCapabilityMajor: *v = p.major; break;
+        case cudaDevAttrIntegrated: case cudaDevAttrCanMapHostMemory: case cudaDevAttrConcurrentKernels: case cudaDevAttrUnifiedAddressing: case cudaDevAttrManagedMemory: *v = 1; break;
+        default: *v = 0;
+    }
+    return cudaSuccess;
+}
+
+/* ------------------------------------------------------------------ streams and events */
+cudaError_t cudaStreamCreate(cudaStream_t* s) { LOCK; if (!ctx()->device) return fail(cudaErrorNoDevice); stream_of(0); *s = make_stream(); return cudaSuccess; }
+cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned) { return cudaStreamCreate(s); }
+cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned, int) { return cudaStreamCreate(s); }
+cudaError_t cudaStreamDestroy(cudaStream_t s) {
+    LOCK;
+    if (!s || !known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+    const cudaError_t e = fail(drain(s));
+    auto& v = ctx()->streams;
+    v.erase(std::find(v.begin(), v.end(), s));
+    delete s;
+    return e;
+}
+cudaError_t cudaStreamSynchronize(cudaStream_t s) {
+    LOCK;
+    if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+    return s ? fail(drain(s)) : drain_all();
+}
+cudaError_t cudaStreamQuery(cudaStream_t s) {
+    LOCK;
+    if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+    c2mStream* t = stream_of(s);
+    commit(t);
+    return busy(t) ? cudaErrorNotReady : fail(drain(t));
+}
+cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned) {
+    LOCK;
+    if (!known_stream(s) || !e) return fail(cudaErrorInvalidResourceHandle);
+    if (!e->recorded || !e->stream || !known_stream(e->stream)) return cudaSuccess;
+    c2mStream* t = stream_of(s);
+    if (t == e->stream) return cudaSuccess;
+    commit(t);
+    [recording(t) encodeWaitForEvent:e->stream->done value:e->value];
+    return cudaSuccess;
+}
+/* the callback runs before any later work in the stream, as CUDA requires */
+cudaError_t cudaLaunchHostFunc(cudaStream_t s, cudaHostFn_t f, void* u) {
+    cudaError_t e;
+    { LOCK; if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle); e = fail(drain(stream_of(s))); }
+    f(u);
+    return e;
+}
+cudaError_t cudaStreamAddCallback(cudaStream_t s, cudaStreamCallback_t f, void* u, unsigned) {
+    cudaError_t e;
+    { LOCK; if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle); e = fail(drain(stream_of(s))); }
+    f(s, e, u);
+    return cudaSuccess;
+}
+cudaError_t cudaEventCreate(cudaEvent_t* e) { *e = new c2mEvent; return cudaSuccess; }
+cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { return cudaEventCreate(e); }
+cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
+    LOCK;
+    if (!e || !known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+    c2mStream* t = stream_of(s);
+    commit(t);
+    e->stream = t;
+    e->value = t->committed;
+    e->cb = t->last;
+    e->cpu_time = now();
+    e->recorded = true;
+    return cudaSuccess;
+}
+cudaError_t cudaEventSynchronize(cudaEvent_t e) {
+    LOCK;
+    if (!e) return fail(cudaErrorInvalidResourceHandle);
+    if (e->recorded && e->cb) [e->cb waitUntilCompleted];
+    return cudaSuccess;
+}
+cudaError_t cudaEventQuery(cudaEvent_t e) {
+    LOCK;
+    if (!e) return fail(cudaErrorInvalidResourceHandle);
+    return e->recorded && e->cb && e->cb.status < MTLCommandBufferStatusCompleted ? cudaErrorNotReady : cudaSuccess;
+}
+cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b) {
+    LOCK;
+    if (!a || !b || !a->recorded || !b->recorded) return fail(cudaErrorInvalidResourceHandle);
+    if ((a->cb && a->cb.status < MTLCommandBufferStatusCompleted) || (b->cb && b->cb.status < MTLCommandBufferStatusCompleted)) return cudaErrorNotReady;
+    /* an event recorded on an idle stream happens when it is recorded, not when older work finished */
+    auto when = [](cudaEvent_t e) { return e->cb ? std::max((double)e->cb.GPUEndTime, e->cb.GPUEndTime > 0 && e->cb.GPUEndTime < e->cpu_time ? e->cpu_time : 0.0) : e->cpu_time; };
+    *ms = (float)((when(b) - when(a)) * 1e3);
+    return cudaSuccess;
+}
+cudaError_t cudaEventDestroy(cudaEvent_t e) { LOCK; delete e; return cudaSuccess; }
+
+/* ------------------------------------------------------------------ errors */
+#define C2M_ERRORS(X)                                                                                                                     \
+    X(cudaSuccess, "no error") X(cudaErrorInvalidValue, "invalid argument") X(cudaErrorMemoryAllocation, "out of memory")                  \
+    X(cudaErrorInitializationError, "initialization error") X(cudaErrorInvalidConfiguration, "invalid configuration argument")            \
+    X(cudaErrorInvalidPitchValue, "invalid pitch argument") X(cudaErrorInvalidSymbol, "invalid device symbol")                            \
+    X(cudaErrorInvalidDevicePointer, "invalid device pointer") X(cudaErrorInvalidMemcpyDirection, "invalid copy direction for memcpy")     \
+    X(cudaErrorNoDevice, "no CUDA-capable device is detected") X(cudaErrorInvalidDevice, "invalid device ordinal")                        \
+    X(cudaErrorInvalidKernelImage, "device kernel image is invalid") X(cudaErrorInvalidResourceHandle, "invalid resource handle")          \
+    X(cudaErrorSymbolNotFound, "named symbol not found") X(cudaErrorNotReady, "device not ready")                                         \
+    X(cudaErrorIllegalAddress, "an illegal memory access was encountered") X(cudaErrorLaunchOutOfResources, "out of resources")            \
+    X(cudaErrorLaunchTimeout, "the launch timed out and was terminated") X(cudaErrorAssert, "device-side assert triggered")                \
+    X(cudaErrorLaunchFailure, "unspecified launch failure") X(cudaErrorNotSupported, "operation not supported") X(cudaErrorUnknown, "unknown error")
+const char* cudaGetErrorString(cudaError_t e) {
+#define X(c, s) if (e == c) return s;
+    C2M_ERRORS(X)
+#undef X
+    return "unrecognized error code";
+}
+const char* cudaGetErrorName(cudaError_t e) {
+#define X(c, s) if (e == c) return #c;
+    C2M_ERRORS(X)
+#undef X
+    return "unrecognized error code";
+}
+cudaError_t cudaGetLastError(void) { LOCK; const cudaError_t e = ctx()->last_error; ctx()->last_error = cudaSuccess; return e; }
+cudaError_t cudaPeekAtLastError(void) { LOCK; return ctx()->last_error; }
+
+/* ------------------------------------------------------------------ arrays and textures */
+struct cudaChannelFormatDesc cudaCreateChannelDesc(int x, int y, int z, int w, enum cudaChannelFormatKind f) { cudaChannelFormatDesc d = {x, y, z, w, f}; return d; }
+
+static MTLPixelFormat pixel_format(const cudaChannelFormatDesc& d, bool normalized) {
+    const int n = d.w ? 4 : d.y ? 2 : 1, f = d.f;
+    const bool u = f == cudaChannelFormatKindUnsigned;
+    if (f == cudaChannelFormatKindFloat && d.x == 32) return n == 1 ? MTLPixelFormatR32Float : n == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA32Float;
+    if (f == cudaChannelFormatKindFloat && d.x == 16) return n == 1 ? MTLPixelFormatR16Float : n == 2 ? MTLPixelFormatRG16Float : MTLPixelFormatRGBA16Float;
+    if (d.x == 8 && normalized) return u ? (n == 1 ? MTLPixelFormatR8Unorm : n == 2 ? MTLPixelFormatRG8Unorm : MTLPixelFormatRGBA8Unorm)
+                                         : (n == 1 ? MTLPixelFormatR8Snorm : n == 2 ? MTLPixelFormatRG8Snorm : MTLPixelFormatRGBA8Snorm);
+    if (d.x == 16 && normalized) return u ? (n == 1 ? MTLPixelFormatR16Unorm : n == 2 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRGBA16Unorm)
+                                          : (n == 1 ? MTLPixelFormatR16Snorm : n == 2 ? MTLPixelFormatRG16Snorm : MTLPixelFormatRGBA16Snorm);
+    if (d.x == 8) return u ? (n == 1 ? MTLPixelFormatR8Uint : n == 2 ? MTLPixelFormatRG8Uint : MTLPixelFormatRGBA8Uint)
+                           : (n == 1 ? MTLPixelFormatR8Sint : n == 2 ? MTLPixelFormatRG8Sint : MTLPixelFormatRGBA8Sint);
+    if (d.x == 16) return u ? (n == 1 ? MTLPixelFormatR16Uint : n == 2 ? MTLPixelFormatRG16Uint : MTLPixelFormatRGBA16Uint)
+                            : (n == 1 ? MTLPixelFormatR16Sint : n == 2 ? MTLPixelFormatRG16Sint : MTLPixelFormatRGBA16Sint);
+    if (d.x == 32) return u ? (n == 1 ? MTLPixelFormatR32Uint : n == 2 ? MTLPixelFormatRG32Uint : MTLPixelFormatRGBA32Uint)
+                            : (n == 1 ? MTLPixelFormatR32Sint : n == 2 ? MTLPixelFormatRG32Sint : MTLPixelFormatRGBA32Sint);
+    return MTLPixelFormatInvalid;
+}
+static id<MTLTexture> make_texture(const cudaChannelFormatDesc& d, size_t w, size_t h, size_t depth) {
+    MTLTextureDescriptor* t = [MTLTextureDescriptor new];
+    t.textureType = depth ? MTLTextureType3D : MTLTextureType2D;        /* 1D arrays are stored as 2D with one row */
+    t.pixelFormat = pixel_format(d, false);
+    t.width = w; t.height = h ? h : 1; t.depth = depth ? depth : 1;
+    t.storageMode = MTLStorageModeShared;
+    t.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    return t.pixelFormat == MTLPixelFormatInvalid ? nil : [ctx()->device newTextureWithDescriptor:t];
+}
+cudaError_t cudaMalloc3DArray(cudaArray_t* a, const cudaChannelFormatDesc* d, cudaExtent e, unsigned flags) {
+    LOCK;
+    if (flags & (cudaArrayLayered | cudaArrayCubemap | cudaArraySurfaceLoadStore)) return fail(cudaErrorNotSupported);
+    id<MTLTexture> t = make_texture(*d, e.width, e.height, e.depth);
+    if (!t) return fail(cudaErrorInvalidValue);
+    if (ctx()->resident) { [ctx()->resident addAllocation:t]; [ctx()->resident commit]; }
+    *a = new c2mArray{t, *d, e.width, e.height ? e.height : 1, e.depth, (size_t)(d->x + d->y + d->z + d->w) / 8};
+    return cudaSuccess;
+}
+cudaError_t cudaMallocArray(cudaArray_t* a, const cudaChannelFormatDesc* d, size_t w, size_t h, unsigned flags) { return cudaMalloc3DArray(a, d, make_cudaExtent(w, h, 0), flags); }
+cudaError_t cudaFreeArray(cudaArray_t a) {
+    LOCK;
+    if (!a) return cudaSuccess;
+    drain_all();
+    if (ctx()->resident) { [ctx()->resident removeAllocation:a->tex]; [ctx()->resident commit]; }
+    delete a;
+    return cudaSuccess;
+}
+cudaError_t cudaMemcpy2DToArray(cudaArray_t a, size_t wo, size_t ho, const void* s, size_t sp, size_t w, size_t h, enum cudaMemcpyKind) {
+    LOCK;
+    const cudaError_t e = drain_all();
+    [a->tex replaceRegion:MTLRegionMake2D(wo / a->elem, ho, w / a->elem, h) mipmapLevel:0 withBytes:cpu(s) bytesPerRow:sp];
+    return e;
+}
+cudaError_t cudaMemcpyToArray(cudaArray_t a, size_t wo, size_t ho, const void* s, size_t n, enum cudaMemcpyKind k) {
+    const size_t row = a->width * a->elem;
+    return cudaMemcpy2DToArray(a, wo, ho, s, row, n < row ? n : row, n < row ? 1 : n / row, k);
+}
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p) {
+    LOCK;
+    if (!p->dstArray || p->srcArray) return fail(cudaErrorNotSupported);
+    const cudaError_t e = drain_all();
+    cudaArray_t a = p->dstArray;
+    [a->tex replaceRegion:MTLRegionMake3D(p->dstPos.x, p->dstPos.y, p->dstPos.z, p->extent.width, p->extent.height ? p->extent.height : 1, p->extent.depth ? p->extent.depth : 1)
+              mipmapLevel:0 slice:0 withBytes:cpu(p->srcPtr.ptr) bytesPerRow:p->srcPtr.pitch bytesPerImage:p->srcPtr.pitch * p->srcPtr.ysize];
+    return e;
+}
+cudaError_t cudaCreateTextureObject(cudaTextureObject_t* out, const cudaResourceDesc* r, const cudaTextureDesc* d, const cudaResourceViewDesc*) {
+    LOCK;
+    Context* c = ctx();
+    const bool norm = d->readMode == cudaReadModeNormalizedFloat;
+    id<MTLTexture> t = nil;
+    TextureRecord rec = {};
+    cudaChannelFormatDesc ch = {};
+    if (r->resType == cudaResourceTypeArray) {
+        c2mArray* a = r->res.array.array;
+        ch = a->desc;
+        const MTLPixelFormat f = pixel_format(ch, norm);
+        t = f == a->tex.pixelFormat ? a->tex : [a->tex newTextureViewWithPixelFormat:f];
+        rec.width = (uint32_t)a->width; rec.height = (uint32_t)a->height;
+    } else if (r->resType == cudaResourceTypePitch2D) {
+        Where w;
+        if (!locate(r->res.pitch2D.devPtr, &w)) return fail(cudaErrorInvalidDevicePointer);
+        ch = r->res.pitch2D.desc;
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixel_format(ch, norm) width:r->res.pitch2D.width height:r->res.pitch2D.height mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        t = [w.buf newTextureWithDescriptor:td offset:w.offset bytesPerRow:r->res.pitch2D.pitchInBytes];
+        rec.width = (uint32_t)r->res.pitch2D.width; rec.height = (uint32_t)r->res.pitch2D.height;
+    } else if (r->resType == cudaResourceTypeLinear) {
+        ch = r->res.linear.desc;
+        rec.linear = gpu(r->res.linear.devPtr);
+        rec.width = (uint32_t)(r->res.linear.sizeInBytes / ((ch.x + ch.y + ch.z + ch.w) / 8));
+    } else return fail(cudaErrorNotSupported);
+    if (!t && !rec.linear) return fail(cudaErrorInvalidValue);
+    id<MTLSamplerState> s = nil;
+    if (t) {
+        MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+        sd.supportArgumentBuffers = YES;
+        sd.normalizedCoordinates = d->normalizedCoords != 0;
+        sd.minFilter = sd.magFilter = d->filterMode == cudaFilterModeLinear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        MTLSamplerAddressMode m[3];
+        for (int i = 0; i < 3; ++i) {
+            cudaTextureAddressMode a = d->addressMode[i];
+            if (!d->normalizedCoords && (a == cudaAddressModeWrap || a == cudaAddressModeMirror)) a = cudaAddressModeClamp;   /* CUDA does the same */
+            m[i] = a == cudaAddressModeWrap ? MTLSamplerAddressModeRepeat : a == cudaAddressModeMirror ? MTLSamplerAddressModeMirrorRepeat
+                 : a == cudaAddressModeBorder ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeClampToEdge;
+        }
+        sd.sAddressMode = m[0]; sd.tAddressMode = m[1]; sd.rAddressMode = m[2];
+        s = [c->device newSamplerStateWithDescriptor:sd];
+        rec.tex = t.gpuResourceID;
+        rec.sampler = s.gpuResourceID;
+        if (c->resident && r->resType != cudaResourceTypeArray) { [c->resident addAllocation:t]; [c->resident commit]; }
+    }
+    rec.format = (uint32_t)ch.f | (uint32_t)ch.x << 8;
+    rec.channels = ch.w ? 4 : ch.y ? 2 : 1;
+    rec.normalized_read = norm;
+    id<MTLBuffer> b = [c->device newBufferWithBytes:&rec length:sizeof rec options:MTLResourceStorageModeShared];
+    make_resident(b);
+    *out = b.gpuAddress;
+    c->textures[b.gpuAddress] = {b, t, s};
+    return cudaSuccess;
+}
+cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t) {
+    LOCK;
+    Context* c = ctx();
+    auto it = c->textures.find(t);
+    if (it == c->textures.end()) return t ? fail(cudaErrorInvalidValue) : cudaSuccess;
+    drain_all();
+    if (c->resident) { [c->resident removeAllocation:it->second.record]; [c->resident commit]; }
+    c->textures.erase(it);
+    return cudaSuccess;
+}

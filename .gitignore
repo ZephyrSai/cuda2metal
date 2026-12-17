@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+*.metallib
+*.air
+*.o
+.DS_Store
+*.bmp

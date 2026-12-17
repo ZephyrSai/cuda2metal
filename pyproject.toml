@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda2metal"
+dynamic = ["version"]
+description = "Port CUDA projects to Metal: readable shaders, working host code, and a list of what is left to do"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["cuda", "metal", "apple silicon", "gpu", "msl", "porting", "translator"]
+classifiers = ["Operating System :: MacOS", "Programming Language :: Python :: 3", "Topic :: Software Development :: Code Generators"]
+
+[project.urls]
+Homepage = "https://github.com/ZephyrSai/cuda2metal"
+
+[project.scripts]
+cuda2metal = "cuda2metal.cli:main"
+
+[tool.setuptools]
+packages = ["cuda2metal"]
+
+[tool.setuptools.package-data]
+cuda2metal = ["runtime/*", "parse/*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "cuda2metal.__version__" }

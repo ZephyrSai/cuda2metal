@@ -1,0 +1,21 @@
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: What this machine has
+        run: |
+          xcodebuild -version
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          python3 -m cuda2metal doctor
+      - name: Tests
+        run: python3 -m unittest discover -v tests
+      - name: Generated documentation is up to date
+        run: python3 scripts/reference.py --check
