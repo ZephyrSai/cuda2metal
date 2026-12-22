@@ -17,9 +17,10 @@ LIBRARIES = {"cublas": "cuBLAS", "cufft": "cuFFT", "curand": "cuRAND", "thrust":
 
 
 def api_names():
-    with open(os.path.join(HERE, "runtime", "cuda_runtime.h")) as f:
-        text = f.read()
-    names = set(re.findall(r"\bcuda[A-Z]\w*", text))
+    names = set()
+    for h in ("cuda_runtime.h", "c2m_graph.h"):
+        with open(os.path.join(HERE, "runtime", h)) as f:
+            names |= set(re.findall(r"\bcuda[A-Z]\w*", f.read()))
     for h in ("cublas_v2.h", "cufft.h", "curand.h", "curand_kernel.h"):
         with open(os.path.join(HERE, "runtime", h)) as f:
             text = f.read()

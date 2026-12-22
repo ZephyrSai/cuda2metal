@@ -25,6 +25,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include <functional>
+#include <set>
+
 #include "cuda_runtime.h"
 
 #if !__has_feature(objc_arc)
@@ -34,12 +37,15 @@
 /* ------------------------------------------------------------------ state */
 struct c2mStream {
     id<MTLCommandQueue> queue;
+    id<MTLFence> order;                      /* each pass waits for the one before it: Metal cannot see memory that kernels reach through pointers */
+    bool passes = false;                     /* has there been one? */
     id<MTLSharedEvent> done;                 /* signalled with the number of each finished command buffer */
     id<MTLCommandBuffer> open, last;         /* being recorded; most recently committed */
     id<MTLComputeCommandEncoder> compute;
     id<MTLBlitCommandEncoder> blit;
     uint64_t committed = 0;
     int recorded = 0;
+    c2mGraph* capture = nullptr;             /* what is sent here goes into this graph instead */
 };
 struct c2mEvent {
     c2mStream* stream = nullptr;
@@ -47,6 +53,7 @@ struct c2mEvent {
     id<MTLCommandBuffer> cb;
     double cpu_time = 0;                     /* used when the stream was idle at the time of the record */
     bool recorded = false;
+    c2mGraph* capture = nullptr;
 };
 struct c2mArray {
     id<MTLTexture> tex;
@@ -116,6 +123,7 @@ c2mStream* make_stream() {
     }
     s->queue = [c->device newCommandQueueWithDescriptor:qd];
     s->done = [c->device newSharedEvent];
+    s->order = [c->device newFence];
     if (c->resident) [s->queue addResidencySet:c->resident];
     c->streams.push_back(s);
     return s;
@@ -132,8 +140,8 @@ bool known_stream(cudaStream_t s) {
 }
 
 void end_encoders(c2mStream* s) {
-    if (s->compute) { [s->compute endEncoding]; s->compute = nil; }
-    if (s->blit) { [s->blit endEncoding]; s->blit = nil; }
+    if (s->compute) { [s->compute updateFence:s->order]; [s->compute endEncoding]; s->compute = nil; s->passes = true; }
+    if (s->blit) { [s->blit updateFence:s->order]; [s->blit endEncoding]; s->blit = nil; s->passes = true; }
 }
 void commit(c2mStream* s) {
     if (!s->open) return;
@@ -193,13 +201,13 @@ id<MTLCommandBuffer> recording(c2mStream* s) {
 id<MTLComputeCommandEncoder> compute(c2mStream* s) {
     id<MTLCommandBuffer> cb = recording(s);
     if (s->blit) end_encoders(s);
-    if (!s->compute) s->compute = [cb computeCommandEncoder];
+    if (!s->compute) { s->compute = [cb computeCommandEncoder]; if (s->passes) [s->compute waitForFence:s->order]; }
     return s->compute;
 }
 id<MTLBlitCommandEncoder> blit(c2mStream* s) {
     id<MTLCommandBuffer> cb = recording(s);
     if (s->compute) end_encoders(s);
-    if (!s->blit) s->blit = [cb blitCommandEncoder];
+    if (!s->blit) { s->blit = [cb blitCommandEncoder]; if (s->passes) [s->blit waitForFence:s->order]; }
     return s->blit;
 }
 /* start work early when the stream is idle; batch small launches when it is not */
@@ -273,6 +281,7 @@ cudaError_t allocate(void** out, size_t size, bool host_visible) {
     else { c->by_cpu[mem] = {b, mem, size, bytes, false}; *out = (void*)mem; }      /* not possible: two addresses */
     return cudaSuccess;
 }
+void pools_forget(void* p);
 cudaError_t release(void* p) {
     if (!p) return cudaSuccess;
     Context* c = ctx();
@@ -284,6 +293,7 @@ cudaError_t release(void* p) {
     if (c->resident) { [c->resident removeAllocation:it->second.buf]; [c->resident commit]; }
     drop_twin(it->second.buf);
     c->allocated -= it->second.size;
+    pools_forget(p);
     if (it->second.mapped) mach_vm_deallocate(mach_task_self(), it->second.base, it->second.pages);
     m->erase(it);
     return e;
@@ -374,6 +384,23 @@ namespace c2m {
 
 void kernel::run(const launch& at, const arg* args, unsigned n) {
     LOCK;
+    if (known_stream(at.stream) && stream_of(at.stream)->capture) {       /* a step of a graph: keep a copy of everything it needs */
+        struct Kept { std::vector<arg> args; std::vector<std::vector<char>> bytes; std::vector<std::vector<unsigned>> fields; };
+        auto kept = std::make_shared<Kept>();
+        kept->bytes.resize(n); kept->fields.resize(n);
+        for (unsigned i = 0; i < n; ++i) {
+            arg a = args[i];
+            if (a.kind == arg::bytes) {
+                kept->bytes[i].assign((const char*)a.p, (const char*)a.p + a.size);
+                if (a.n_pointer_fields) kept->fields[i].assign(a.pointer_fields, a.pointer_fields + a.n_pointer_fields);
+                a.p = kept->bytes[i].data();
+                a.pointer_fields = kept->fields[i].data();
+            }
+            kept->args.push_back(a);
+        }
+        captured(at, [=](const launch& here) { run(here, kept->args.data(), n); });
+        return;
+    }
     @autoreleasepool {
         Context* c = ctx();
         KernelState* k = (KernelState*)state_;
@@ -495,6 +522,28 @@ void* metal_buffer(const void* p, size_t* offset) {
 
 }  // namespace c2m
 
+/* ------------------------------------------------------------------ graphs: the structures; the API is at the end */
+typedef std::function<cudaError_t(cudaStream_t)> Work;
+struct c2mGraphNode {
+    enum cudaGraphNodeType type;
+    Work run;
+    std::vector<c2mGraphNode*> after;
+};
+struct c2mGraph { std::vector<std::unique_ptr<c2mGraphNode>> nodes; };
+struct c2mGraphExec { struct Step { const c2mGraphNode* node; Work run; }; std::vector<Step> steps; };
+static cudaGraphNode_t add_node(cudaGraph_t g, enum cudaGraphNodeType type, Work run, const cudaGraphNode_t* after, size_t n) {
+    g->nodes.push_back(std::unique_ptr<c2mGraphNode>(new c2mGraphNode{type, std::move(run), std::vector<c2mGraphNode*>(after, after + n)}));
+    return g->nodes.back().get();
+}
+/* is this stream being captured? Then the work becomes the next step of its graph */
+static bool record_step(cudaStream_t s, enum cudaGraphNodeType type, Work run) {
+    cudaGraph_t g = stream_of(s)->capture;
+    if (!g) return false;
+    cudaGraphNode_t last = g->nodes.empty() ? nullptr : g->nodes.back().get();
+    add_node(g, type, std::move(run), &last, last ? 1 : 0);
+    return true;
+}
+
 /* ------------------------------------------------------------------ memory API */
 cudaError_t cudaMalloc(void** p, size_t n) { LOCK; if (!p) return fail(cudaErrorInvalidValue); return allocate(p, n, false); }
 cudaError_t cudaMallocManaged(void** p, size_t n, unsigned) { LOCK; if (!p || !n) return fail(cudaErrorInvalidValue); return allocate(p, n, true); }
@@ -557,6 +606,7 @@ cudaError_t cudaMemcpy(void* d, const void* s, size_t n, enum cudaMemcpyKind) { 
 cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, enum cudaMemcpyKind, cudaStream_t st) {
     LOCK;
     if (!known_stream(st)) return fail(cudaErrorInvalidResourceHandle);
+    if (record_step(st, cudaGraphNodeTypeMemcpy, [=](cudaStream_t t) { return cudaMemcpyAsync(d, s, n, cudaMemcpyDefault, t); })) return cudaSuccess;
     @autoreleasepool { return copy(d, s, n, stream_of(st), true); }
 }
 cudaError_t cudaMemcpy2D(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, enum cudaMemcpyKind) {
@@ -573,6 +623,7 @@ cudaError_t cudaMemsetAsync(void* p, int v, size_t n, cudaStream_t st) {
     Where w;
     if (!known_stream(st)) return fail(cudaErrorInvalidResourceHandle);
     if (!p || !locate(p, &w) || (uint64_t)p + n > owner(p)->base + owner(p)->size) return fail(cudaErrorInvalidValue);
+    if (record_step(st, cudaGraphNodeTypeMemset, [=](cudaStream_t t) { return cudaMemsetAsync(p, v, n, t); })) return cudaSuccess;
     @autoreleasepool {
         c2mStream* s = stream_of(st);
         bool any = false;
@@ -679,6 +730,7 @@ cudaError_t cudaStreamDestroy(cudaStream_t s) {
 cudaError_t cudaStreamSynchronize(cudaStream_t s) {
     LOCK;
     if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+    if (stream_of(s)->capture) return fail(cudaErrorStreamCaptureUnsupported);
     return s ? fail(drain(s)) : drain_all();
 }
 cudaError_t cudaStreamQuery(cudaStream_t s) {
@@ -691,8 +743,9 @@ cudaError_t cudaStreamQuery(cudaStream_t s) {
 cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned) {
     LOCK;
     if (!known_stream(s) || !e) return fail(cudaErrorInvalidResourceHandle);
-    if (!e->recorded || !e->stream || !known_stream(e->stream)) return cudaSuccess;
     c2mStream* t = stream_of(s);
+    for (c2mStream* o : ctx()->streams) if (e->capture && o->capture == e->capture) { t->capture = e->capture; return cudaSuccess; }     /* joins that graph */
+    if (t->capture || !e->recorded || !e->stream || !known_stream(e->stream)) return cudaSuccess;
     if (t == e->stream) return cudaSuccess;
     commit(t);
     [recording(t) encodeWaitForEvent:e->stream->done value:e->value];
@@ -701,7 +754,12 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned) {
 /* the callback runs before any later work in the stream, as CUDA requires */
 cudaError_t cudaLaunchHostFunc(cudaStream_t s, cudaHostFn_t f, void* u) {
     cudaError_t e;
-    { LOCK; if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle); e = fail(drain(stream_of(s))); }
+    {
+        LOCK;
+        if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+        if (record_step(s, cudaGraphNodeTypeHost, [=](cudaStream_t t) { return cudaLaunchHostFunc(t, f, u); })) return cudaSuccess;
+        e = fail(drain(stream_of(s)));
+    }
     f(u);
     return e;
 }
@@ -717,6 +775,8 @@ cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) {
     LOCK;
     if (!e || !known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
     c2mStream* t = stream_of(s);
+    e->capture = t->capture;
+    if (t->capture) return cudaSuccess;                            /* steps keep their order, so there is nothing to wait for */
     commit(t);
     e->stream = t;
     e->value = t->committed;
@@ -753,6 +813,7 @@ cudaError_t cudaEventDestroy(cudaEvent_t e) { LOCK; delete e; return cudaSuccess
     X(cudaErrorInitializationError, "initialization error") X(cudaErrorInvalidConfiguration, "invalid configuration argument")            \
     X(cudaErrorInvalidPitchValue, "invalid pitch argument") X(cudaErrorInvalidSymbol, "invalid device symbol")                            \
     X(cudaErrorInvalidDevicePointer, "invalid device pointer") X(cudaErrorInvalidMemcpyDirection, "invalid copy direction for memcpy")     \
+    X(cudaErrorInvalidDeviceFunction, "invalid device function") X(cudaErrorStreamCaptureUnsupported, "operation not permitted when stream is capturing") \
     X(cudaErrorNoDevice, "no CUDA-capable device is detected") X(cudaErrorInvalidDevice, "invalid device ordinal")                        \
     X(cudaErrorInvalidKernelImage, "device kernel image is invalid") X(cudaErrorInvalidResourceHandle, "invalid resource handle")          \
     X(cudaErrorSymbolNotFound, "named symbol not found") X(cudaErrorNotReady, "device not ready")                                         \
@@ -833,11 +894,39 @@ cudaError_t cudaMemcpyToArray(cudaArray_t a, size_t wo, size_t ho, const void* s
 }
 cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p) {
     LOCK;
-    if (!p->dstArray || p->srcArray) return fail(cudaErrorNotSupported);
+    if (p->dstArray && p->srcArray) return fail(cudaErrorNotSupported);
     const cudaError_t e = drain_all();
-    cudaArray_t a = p->dstArray;
-    [a->tex replaceRegion:MTLRegionMake3D(p->dstPos.x, p->dstPos.y, p->dstPos.z, p->extent.width, p->extent.height ? p->extent.height : 1, p->extent.depth ? p->extent.depth : 1)
-              mipmapLevel:0 slice:0 withBytes:cpu(p->srcPtr.ptr) bytesPerRow:p->srcPtr.pitch bytesPerImage:p->srcPtr.pitch * p->srcPtr.ysize];
+    const size_t h = p->extent.height ? p->extent.height : 1, d = p->extent.depth ? p->extent.depth : 1;
+    if (cudaArray_t a = p->dstArray ? p->dstArray : p->srcArray) {              /* with an array involved, widths count elements */
+        const cudaPitchedPtr& m = p->dstArray ? p->srcPtr : p->dstPtr;
+        const cudaPos &there = p->dstArray ? p->dstPos : p->srcPos, &here = p->dstArray ? p->srcPos : p->dstPos;
+        char* q = cpu(m.ptr) + here.x + here.y * m.pitch + here.z * m.pitch * m.ysize;
+        const MTLRegion r = MTLRegionMake3D(there.x, there.y, there.z, p->extent.width, h, d);
+        if (p->dstArray) [a->tex replaceRegion:r mipmapLevel:0 slice:0 withBytes:q bytesPerRow:m.pitch bytesPerImage:m.pitch * m.ysize];
+        else [a->tex getBytes:q bytesPerRow:m.pitch bytesPerImage:m.pitch * m.ysize fromRegion:r mipmapLevel:0 slice:0];
+        return e;
+    }
+    if (!p->dstPtr.ptr || !p->srcPtr.ptr) return fail(cudaErrorInvalidValue);
+    auto at = [](const cudaPitchedPtr& m, const cudaPos& o, size_t y, size_t z) { return cpu(m.ptr) + o.x + (o.y + y) * m.pitch + (o.z + z) * m.pitch * m.ysize; };
+    for (size_t z = 0; z < d; ++z) for (size_t y = 0; y < h; ++y) memmove(at(p->dstPtr, p->dstPos, y, z), at(p->srcPtr, p->srcPos, y, z), p->extent.width);
+    return e;
+}
+cudaError_t cudaMemcpy3DAsync(const cudaMemcpy3DParms* p, cudaStream_t) { return cudaMemcpy3D(p); }
+cudaError_t cudaMalloc3D(cudaPitchedPtr* p, cudaExtent e) {
+    if (!p) { LOCK; return fail(cudaErrorInvalidValue); }
+    *p = {nullptr, 0, e.width, e.height};
+    return cudaMallocPitch(&p->ptr, &p->pitch, e.width, e.height * (e.depth ? e.depth : 1));
+}
+cudaError_t cudaMemset3D(cudaPitchedPtr p, int v, cudaExtent e) {
+    LOCK;
+    const cudaError_t r = drain_all();
+    for (size_t z = 0; z < e.depth; ++z) for (size_t y = 0; y < e.height; ++y) memset(cpu(p.ptr) + (z * p.ysize + y) * p.pitch, v, e.width);
+    return r;
+}
+cudaError_t cudaMemcpy2DFromArray(void* d, size_t dp, cudaArray_const_t a, size_t wo, size_t ho, size_t w, size_t h, enum cudaMemcpyKind) {
+    LOCK;
+    const cudaError_t e = drain_all();
+    [a->tex getBytes:cpu(d) bytesPerRow:dp fromRegion:MTLRegionMake2D(wo / a->elem, ho, w / a->elem, h) mipmapLevel:0];
     return e;
 }
 cudaError_t cudaCreateTextureObject(cudaTextureObject_t* out, const cudaResourceDesc* r, const cudaTextureDesc* d, const cudaResourceViewDesc*) {
@@ -905,3 +994,277 @@ cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t) {
     c->textures.erase(it);
     return cudaSuccess;
 }
+
+/* ------------------------------------------------------------------ kernels as values */
+static std::unordered_map<const void*, c2m::entry_t>& entries() { static auto* e = new std::unordered_map<const void*, c2m::entry_t>; return *e; }
+void c2m::enter(const void* f, const entry_t& e) { LOCK; entries().emplace(f, e); }
+bool c2m::captured(const launch& at, std::function<void(const launch&)> again) {
+    LOCK;
+    if (!known_stream(at.stream)) return false;
+    return record_step(at.stream, cudaGraphNodeTypeKernel, [=](cudaStream_t s) { launch here = at; here.stream = s; again(here); return cudaPeekAtLastError(); });
+}
+/* the launch, holding its own copy of the arguments; empty if f is no kernel */
+static Work kernel_work(const void* f, dim3 grid, dim3 block, size_t shared, void** args) {
+    auto it = entries().find(f);
+    if (it == entries().end()) {
+        fprintf(stderr, "cuda2metal: a launch by address got %p, which is not a kernel\n", f);
+        fail(cudaErrorInvalidDeviceFunction);
+        return nullptr;
+    }
+    const c2m::entry_t e = it->second;
+    std::vector<std::vector<max_align_t>> values;
+    for (size_t i = 0; i < e.sizes.size(); ++i) {
+        if (!args || !args[i]) { fail(cudaErrorInvalidValue); return nullptr; }
+        values.emplace_back((e.sizes[i] + sizeof(max_align_t) - 1) / sizeof(max_align_t));
+        memcpy(values.back().data(), args[i], e.sizes[i]);
+    }
+    return [=](cudaStream_t s) mutable {
+        std::vector<void*> p;
+        for (auto& v : values) p.push_back(v.data());
+        cudaError_t before;
+        { LOCK; before = ctx()->last_error; ctx()->last_error = cudaSuccess; }
+        e.call(f, c2m::launch(grid, block, shared, s), p.data());
+        LOCK;
+        const cudaError_t now = ctx()->last_error;
+        if (now == cudaSuccess) ctx()->last_error = before;
+        return now;
+    };
+}
+cudaError_t cudaLaunchKernel(const void* f, dim3 grid, dim3 block, void** args, size_t shared, cudaStream_t s) {
+    Work w;
+    { LOCK; w = kernel_work(f, grid, block, shared, args); }
+    return w ? w(s) : cudaPeekAtLastError();
+}
+cudaError_t cudaLaunchCooperativeKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t) {
+    LOCK;
+    fputs("cuda2metal: Metal cannot make all blocks of a launch wait for each other, so there are no cooperative launches. Split the kernel at the grid's sync()\n", stderr);
+    return fail(cudaErrorNotSupported);
+}
+
+/* ------------------------------------------------------------------ graphs */
+cudaError_t cudaGraphCreate(cudaGraph_t* g, unsigned) { if (!g) { LOCK; return fail(cudaErrorInvalidValue); } *g = new c2mGraph; return cudaSuccess; }
+cudaError_t cudaGraphDestroy(cudaGraph_t g) { delete g; return cudaSuccess; }
+static cudaError_t added(cudaGraphNode_t* out, cudaGraph_t g, enum cudaGraphNodeType type, Work run, const cudaGraphNode_t* after, size_t n) {
+    if (!out || !g || (n && !after)) return fail(cudaErrorInvalidValue);
+    *out = add_node(g, type, std::move(run), after, n);
+    return cudaSuccess;
+}
+cudaError_t cudaGraphAddKernelNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, const cudaKernelNodeParams* p) {
+    LOCK;
+    Work w = p ? kernel_work(p->func, p->gridDim, p->blockDim, p->sharedMemBytes, p->kernelParams) : nullptr;
+    if (!w) return p ? ctx()->last_error : fail(cudaErrorInvalidValue);
+    return added(out, g, cudaGraphNodeTypeKernel, std::move(w), after, n);
+}
+cudaError_t cudaGraphAddMemcpyNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, const cudaMemcpy3DParms* p) {
+    LOCK;
+    if (!p) return fail(cudaErrorInvalidValue);
+    const cudaMemcpy3DParms q = *p;
+    return added(out, g, cudaGraphNodeTypeMemcpy, [=](cudaStream_t s) { return cudaMemcpy3DAsync(&q, s); }, after, n);
+}
+cudaError_t cudaGraphAddMemcpyNode1D(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, void* d, const void* s, size_t bytes, enum cudaMemcpyKind k) {
+    LOCK;
+    return added(out, g, cudaGraphNodeTypeMemcpy, [=](cudaStream_t t) { return cudaMemcpyAsync(d, s, bytes, k, t); }, after, n);
+}
+static cudaError_t set_elements(const cudaMemsetParams& p, cudaStream_t s) {
+    const unsigned b = p.value & 255;
+    const bool same = p.elementSize == 1 || (p.elementSize == 2 && (p.value & 0xffff) == b * 0x101) || (p.elementSize == 4 && p.value == b * 0x1010101);
+    if (same && p.height <= 1) return cudaMemsetAsync(p.dst, (int)b, p.width * p.elementSize, s);
+    if (p.elementSize != 1 && p.elementSize != 2 && p.elementSize != 4) { LOCK; return fail(cudaErrorInvalidValue); }
+    const cudaError_t e = cudaStreamSynchronize(s);
+    LOCK;
+    for (size_t y = 0; y < (p.height ? p.height : 1); ++y) {
+        char* row = cpu(p.dst) + y * p.pitch;
+        for (size_t x = 0; x < p.width; ++x) memcpy(row + x * p.elementSize, &p.value, p.elementSize);
+    }
+    return e;
+}
+cudaError_t cudaGraphAddMemsetNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, const cudaMemsetParams* p) {
+    LOCK;
+    if (!p) return fail(cudaErrorInvalidValue);
+    const cudaMemsetParams q = *p;
+    return added(out, g, cudaGraphNodeTypeMemset, [=](cudaStream_t s) { return set_elements(q, s); }, after, n);
+}
+cudaError_t cudaGraphAddHostNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, const cudaHostNodeParams* p) {
+    LOCK;
+    if (!p || !p->fn) return fail(cudaErrorInvalidValue);
+    const cudaHostNodeParams q = *p;
+    return added(out, g, cudaGraphNodeTypeHost, [=](cudaStream_t s) { return cudaLaunchHostFunc(s, q.fn, q.userData); }, after, n);
+}
+cudaError_t cudaGraphAddEmptyNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n) {
+    LOCK;
+    return added(out, g, cudaGraphNodeTypeEmpty, [](cudaStream_t) { return cudaSuccess; }, after, n);
+}
+/* its nodes in an order in which each comes after those it depends on; false if it goes in circles */
+static bool in_order(cudaGraph_t g, std::vector<c2mGraphExec::Step>* steps) {
+    std::set<const c2mGraphNode*> done;
+    for (bool more = true; more && done.size() < g->nodes.size();) {
+        more = false;
+        for (auto& n : g->nodes) {
+            if (done.count(n.get())) continue;
+            bool ready = true;
+            for (c2mGraphNode* a : n->after) ready &= done.count(a) != 0;
+            if (ready) { done.insert(n.get()); steps->push_back({n.get(), n->run}); more = true; }
+        }
+    }
+    return done.size() == g->nodes.size();
+}
+static cudaError_t run_steps(const std::vector<c2mGraphExec::Step>& steps, cudaStream_t s) {
+    cudaError_t r = cudaSuccess;
+    for (const auto& x : steps) { const cudaError_t e = x.run(s); if (r == cudaSuccess) r = e; }
+    return r;
+}
+cudaError_t cudaGraphAddChildGraphNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, cudaGraph_t child) {
+    LOCK;
+    std::vector<c2mGraphExec::Step> steps;
+    if (!child || !in_order(child, &steps)) return fail(cudaErrorInvalidValue);
+    return added(out, g, cudaGraphNodeTypeGraph, [=](cudaStream_t s) { return run_steps(steps, s); }, after, n);
+}
+cudaError_t cudaGraphClone(cudaGraph_t* out, cudaGraph_t g) {
+    LOCK;
+    if (!out || !g) return fail(cudaErrorInvalidValue);
+    std::map<const c2mGraphNode*, c2mGraphNode*> twin;
+    *out = new c2mGraph;
+    for (auto& n : g->nodes) twin[n.get()] = add_node(*out, n->type, n->run, nullptr, 0);
+    for (auto& n : g->nodes) for (c2mGraphNode* a : n->after) twin[n.get()]->after.push_back(twin[a]);
+    return cudaSuccess;
+}
+static bool has(cudaGraph_t g, cudaGraphNode_t n) { for (auto& x : g->nodes) if (x.get() == n) return true; return false; }
+cudaError_t cudaGraphAddDependencies(cudaGraph_t g, const cudaGraphNode_t* from, const cudaGraphNode_t* to, size_t n) {
+    LOCK;
+    for (size_t i = 0; i < n; ++i) { if (!g || !has(g, from[i]) || !has(g, to[i])) return fail(cudaErrorInvalidValue); to[i]->after.push_back(from[i]); }
+    return cudaSuccess;
+}
+cudaError_t cudaGraphRemoveDependencies(cudaGraph_t g, const cudaGraphNode_t* from, const cudaGraphNode_t* to, size_t n) {
+    LOCK;
+    for (size_t i = 0; i < n; ++i) {
+        if (!g || !has(g, from[i]) || !has(g, to[i])) return fail(cudaErrorInvalidValue);
+        auto& a = to[i]->after;
+        a.erase(std::remove(a.begin(), a.end(), from[i]), a.end());
+    }
+    return cudaSuccess;
+}
+static cudaError_t list_nodes(cudaGraph_t g, cudaGraphNode_t* out, size_t* n, bool roots) {
+    if (!g || !n) return fail(cudaErrorInvalidValue);
+    size_t k = 0;
+    for (auto& x : g->nodes) if (!roots || x->after.empty()) { if (out && k < *n) out[k] = x.get(); ++k; }
+    *n = out ? std::min(*n, k) : k;
+    return cudaSuccess;
+}
+cudaError_t cudaGraphGetNodes(cudaGraph_t g, cudaGraphNode_t* out, size_t* n) { LOCK; return list_nodes(g, out, n, false); }
+cudaError_t cudaGraphGetRootNodes(cudaGraph_t g, cudaGraphNode_t* out, size_t* n) { LOCK; return list_nodes(g, out, n, true); }
+cudaError_t cudaGraphNodeGetType(cudaGraphNode_t n, enum cudaGraphNodeType* t) { LOCK; if (!n || !t) return fail(cudaErrorInvalidValue); *t = n->type; return cudaSuccess; }
+cudaError_t cudaGraphKernelNodeSetParams(cudaGraphNode_t n, const cudaKernelNodeParams* p) {
+    LOCK;
+    if (!n || !p || n->type != cudaGraphNodeTypeKernel) return fail(cudaErrorInvalidValue);
+    Work w = kernel_work(p->func, p->gridDim, p->blockDim, p->sharedMemBytes, p->kernelParams);
+    if (!w) return ctx()->last_error;
+    n->run = std::move(w);
+    return cudaSuccess;
+}
+cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t* out, cudaGraph_t g, unsigned) {
+    LOCK;
+    if (!out || !g) return fail(cudaErrorInvalidValue);
+    std::unique_ptr<c2mGraphExec> x(new c2mGraphExec);
+    if (!in_order(g, &x->steps)) return fail(cudaErrorInvalidValue);
+    *out = x.release();
+    return cudaSuccess;
+}
+cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t x, cudaGraphNode_t n, const cudaKernelNodeParams* p) {
+    LOCK;
+    if (!x || !p) return fail(cudaErrorInvalidValue);
+    for (auto& s : x->steps) if (s.node == n) {
+        Work w = kernel_work(p->func, p->gridDim, p->blockDim, p->sharedMemBytes, p->kernelParams);
+        if (!w) return ctx()->last_error;
+        s.run = std::move(w);
+        return cudaSuccess;
+    }
+    return fail(cudaErrorInvalidValue);
+}
+cudaError_t cudaGraphExecUpdate(cudaGraphExec_t x, cudaGraph_t g, void*) {
+    LOCK;
+    std::vector<c2mGraphExec::Step> steps;
+    if (!x || !g || !in_order(g, &steps)) return fail(cudaErrorInvalidValue);
+    x->steps = std::move(steps);
+    return cudaSuccess;
+}
+cudaError_t cudaGraphUpload(cudaGraphExec_t x, cudaStream_t) { LOCK; return x ? cudaSuccess : fail(cudaErrorInvalidValue); }
+cudaError_t cudaGraphLaunch(cudaGraphExec_t x, cudaStream_t s) {
+    std::vector<c2mGraphExec::Step> steps;
+    {
+        LOCK;
+        if (!x) return fail(cudaErrorInvalidValue);
+        if (!known_stream(s)) return fail(cudaErrorInvalidResourceHandle);
+        steps = x->steps;
+    }
+    return run_steps(steps, s);             /* without the lock: a host node may call anything */
+}
+cudaError_t cudaGraphExecDestroy(cudaGraphExec_t x) { delete x; return cudaSuccess; }
+cudaError_t cudaStreamBeginCapture(cudaStream_t s, enum cudaStreamCaptureMode) {
+    LOCK;
+    if (!known_stream(s) || stream_of(s)->capture) return fail(cudaErrorInvalidResourceHandle);
+    stream_of(s)->capture = new c2mGraph;
+    return cudaSuccess;
+}
+cudaError_t cudaStreamEndCapture(cudaStream_t s, cudaGraph_t* g) {
+    LOCK;
+    if (!g || !known_stream(s) || !stream_of(s)->capture) return fail(cudaErrorInvalidValue);
+    *g = stream_of(s)->capture;
+    for (c2mStream* t : ctx()->streams) if (t->capture == *g) t->capture = nullptr;
+    return cudaSuccess;
+}
+cudaError_t cudaStreamIsCapturing(cudaStream_t s, enum cudaStreamCaptureStatus* status) {
+    LOCK;
+    if (!status || !known_stream(s)) return fail(cudaErrorInvalidValue);
+    *status = stream_of(s)->capture ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone;
+    return cudaSuccess;
+}
+
+/* ------------------------------------------------------------------ memory pools */
+struct c2mMemPool { uint64_t attr[9] = {0, 1, 1, 1}; std::unordered_map<void*, size_t> live; };
+static cudaMemPool_t default_pool() { static c2mMemPool* p = new c2mMemPool; return p; }
+static cudaMemPool_t& current_pool() { static cudaMemPool_t p = default_pool(); return p; }
+static std::set<cudaMemPool_t>& pools() { static auto* s = new std::set<cudaMemPool_t>{default_pool()}; return *s; }
+namespace { void pools_forget(void* p) {
+    for (cudaMemPool_t m : pools()) {
+        auto it = m->live.find(p);
+        if (it != m->live.end()) { m->attr[cudaMemPoolAttrUsedMemCurrent] -= it->second; m->live.erase(it); }
+    }
+} }
+cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t* p, int d) { LOCK; if (!p || d) return fail(cudaErrorInvalidDevice); *p = default_pool(); return cudaSuccess; }
+cudaError_t cudaDeviceGetMemPool(cudaMemPool_t* p, int d) { LOCK; if (!p || d) return fail(cudaErrorInvalidDevice); *p = current_pool(); return cudaSuccess; }
+cudaError_t cudaDeviceSetMemPool(int d, cudaMemPool_t p) { LOCK; if (d || !pools().count(p)) return fail(cudaErrorInvalidValue); current_pool() = p; return cudaSuccess; }
+cudaError_t cudaMemPoolCreate(cudaMemPool_t* p, const cudaMemPoolProps*) { LOCK; if (!p) return fail(cudaErrorInvalidValue); *p = new c2mMemPool; pools().insert(*p); return cudaSuccess; }
+cudaError_t cudaMemPoolDestroy(cudaMemPool_t p) {
+    LOCK;
+    if (p == default_pool() || !pools().count(p)) return fail(cudaErrorInvalidValue);
+    if (current_pool() == p) current_pool() = default_pool();
+    pools().erase(p);
+    delete p;
+    return cudaSuccess;
+}
+cudaError_t cudaMemPoolTrimTo(cudaMemPool_t p, size_t) { LOCK; return pools().count(p) ? cudaSuccess : fail(cudaErrorInvalidValue); }
+cudaError_t cudaMemPoolSetAttribute(cudaMemPool_t p, enum cudaMemPoolAttr a, void* v) {
+    LOCK;
+    if (!v || !pools().count(p) || a < 1 || a > 8) return fail(cudaErrorInvalidValue);
+    if (a <= 3) p->attr[a] = *(int*)v; else if (a == cudaMemPoolAttrUsedMemHigh || a == cudaMemPoolAttrReservedMemHigh) p->attr[a] = p->attr[cudaMemPoolAttrUsedMemCurrent]; else p->attr[a] = *(uint64_t*)v;
+    return cudaSuccess;
+}
+cudaError_t cudaMemPoolGetAttribute(cudaMemPool_t p, enum cudaMemPoolAttr a, void* v) {
+    LOCK;
+    if (!v || !pools().count(p) || a < 1 || a > 8) return fail(cudaErrorInvalidValue);
+    if (a <= 3) *(int*)v = (int)p->attr[a]; else *(uint64_t*)v = p->attr[a == cudaMemPoolAttrReservedMemCurrent ? cudaMemPoolAttrUsedMemCurrent : a == cudaMemPoolAttrReservedMemHigh ? cudaMemPoolAttrUsedMemHigh : a];
+    return cudaSuccess;
+}
+cudaError_t cudaMallocFromPoolAsync(void** p, size_t n, cudaMemPool_t m, cudaStream_t) {
+    LOCK;
+    if (!p || !pools().count(m)) return fail(cudaErrorInvalidValue);
+    const cudaError_t e = allocate(p, n, false);
+    if (e == cudaSuccess && *p) {
+        m->live[*p] = n;
+        uint64_t& used = m->attr[cudaMemPoolAttrUsedMemCurrent] += n, &high = m->attr[cudaMemPoolAttrUsedMemHigh];
+        high = std::max(high, used);
+    }
+    return e;
+}
+cudaError_t cudaMallocAsync(void** p, size_t n, cudaStream_t s) { LOCK; return cudaMallocFromPoolAsync(p, n, current_pool(), s); }
+cudaError_t cudaFreeAsync(void* p, cudaStream_t) { LOCK; return release(p); }

@@ -73,6 +73,7 @@ class HostWriter:
                     self._drop(it.file, it.start, it.end)
         for f in unit.files:
             self._launches(f)
+            self._handles(f)
             if check:
                 self._shared_for_cpu(f)
         self._lambdas()                     # after the launches: a lambda can be the first argument of one
@@ -237,7 +238,8 @@ class HostWriter:
         what = "c2m::variant(\"%s\", {%s})" % (metal, ", ".join(tparams)) if tparams else "\"%s\"" % "::".join([n for n in it.ns if n] + [metal])
         run = "shader.dispatch(launch%s);" % "".join(", " + a for a in args)
         if self.check:
-            run = self._checked(c, v, sample, names, tparams, what, run)
+            again = "%s%s(%s);" % (name, self._own_arguments(c), ", ".join(["launch"] + names))
+            run = "if (c2m::captured(launch, [=](const c2m::launch& launch) { %s })) return;\n    " % again + self._checked(c, v, sample, names, tparams, what, run)
         body = "%s {\n    static c2m::kernel shader(\"%s\", %s);\n    %s\n}" % (sig, self.unit.stem, what, run)
         if self.check:
             at = c.location[1]
@@ -246,10 +248,15 @@ class HostWriter:
             return
         self._e(it.file).replace(it.start, it.end, body)
 
+    @staticmethod
+    def _own_arguments(c):
+        own = [k.name for k in c.kids if k.kind in ("TemplateTypeParameter", "NonTypeTemplateParameter")]
+        return "<%s>" % ", ".join(own) if own else ""
+
     def _checked(self, c, v, sample, names, tparams, what, run):
         if v is None or "texture" in v.flags:
             return "if (!c2m::check::skipped(%s, \"not checked: it reads textures\")) return;\n    %s" % (what, run)
-        targs = "<%s>" % ", ".join(k.name for k in c.kids if k.kind in ("TemplateTypeParameter", "NonTypeTemplateParameter")) if tparams else ""
+        targs = self._own_arguments(c)
         watch = []
         for p, n in zip(sample.args, names):
             if p.type.is_pointer or p.type.is_array:
@@ -259,6 +266,46 @@ class HostWriter:
         symbols = ", ".join("c2m::symbol(%s)" % g.name for g in getattr(v, "symbols", []))
         return ("if (!c2m::check::before(%s, launch, [=]() mutable { %s_on_cpu%s(%s); }, {%s})) return;\n    %s\n    c2m::check::after(%s, {%s});"
                 % (what, c.name.split("<")[0], targs, ", ".join(names), symbols, run, what, ", ".join(watch)))
+
+    def _reference_at(self, file, at):
+        """the syntax tree from the top down to the name that is written at this place"""
+        path, here = [], self.unit.tu
+        while here is not None:
+            path.append(here)
+            if here.kind == "DeclRefExpr" and here.start[:2] == (file, at):
+                return path
+            here = next((k for k in here.kids if k.start[0] == file and k.start[1] <= at < k.end[1] and k.kind not in ("macro definition", "macro expansion")), None)
+
+        def below(c, up):                       # inside a macro's arguments the pieces around it do not say where they are
+            if c.kind == "DeclRefExpr" and c.start[:2] == (file, at):
+                return up + [c]
+            return next((r for r in (below(k, up + [c]) for k in c.kids) if r), None)
+        n = max((i for i, c in enumerate(path) if c.kind in FUNCS), default=len(path) - 1)
+        return below(path[n], path[:n]) if n else None
+
+    def _handles(self, file):
+        """a kernel used as a value: (void*)k -> (void*)c2m::entry(k), so that cudaLaunchKernel and graphs can find out what it takes"""
+        names = {k.name.split("<")[0] for k in self.unit.kernels}
+        src = self.unit.src(file)
+        toks = [t for t in src.tokens if t.kind != "comment"]
+        for i, t in enumerate(toks):
+            if t.kind != "ident" or t.text not in names or toks[i + 1].text in ("<<<", "("):
+                continue
+            path = self._reference_at(file, t.start)
+            if path is None:
+                continue
+            ref = path[-1]
+            named = [ref.referenced] + [c for k in ref.kids if k.kind == "OverloadedDeclRef" for c in k.candidates]
+            if not any("attribute(global)" in c.attrs for c in named if not c.null):
+                continue
+            after = src.next(ref.end[1])
+            while after and after.text == ")":
+                after = src.next(after.end)
+            asks = next((c for c in reversed(path) if c.kind == "CallExpr"), None)
+            if (after and after.text == "<<<") or (asks is not None and re.match(r"cuda(Func|Occupancy)", asks.name)):
+                continue
+            self._e(file).insert(ref.start[1], "c2m::entry(")
+            self._e(file).insert(ref.end[1], ")", first=True)
 
     def _launches(self, file):
         src = self.unit.src(file)

@@ -98,6 +98,7 @@ enum cudaError {
     cudaErrorInvalidSymbol = 13,
     cudaErrorInvalidDevicePointer = 17,
     cudaErrorInvalidMemcpyDirection = 21,
+    cudaErrorInvalidDeviceFunction = 98,
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidKernelImage = 200,
@@ -110,6 +111,7 @@ enum cudaError {
     cudaErrorAssert = 710,
     cudaErrorLaunchFailure = 719,
     cudaErrorNotSupported = 801,
+    cudaErrorStreamCaptureUnsupported = 900,
     cudaErrorUnknown = 999
 };
 typedef enum cudaError cudaError_t;
@@ -285,6 +287,10 @@ C2M_API cudaError_t cudaFreeArray(cudaArray_t array);
 C2M_API cudaError_t cudaMemcpy2DToArray(cudaArray_t dst, size_t wOffset, size_t hOffset, const void* src, size_t spitch, size_t width, size_t height, enum cudaMemcpyKind kind);
 C2M_API cudaError_t cudaMemcpyToArray(cudaArray_t dst, size_t wOffset, size_t hOffset, const void* src, size_t n, enum cudaMemcpyKind kind);
 C2M_API cudaError_t cudaMemcpy3D(const struct cudaMemcpy3DParms* p);
+C2M_API cudaError_t cudaMemcpy3DAsync(const struct cudaMemcpy3DParms* p, cudaStream_t stream);
+C2M_API cudaError_t cudaMalloc3D(struct cudaPitchedPtr* p, struct cudaExtent extent);
+C2M_API cudaError_t cudaMemset3D(struct cudaPitchedPtr p, int value, struct cudaExtent extent);
+C2M_API cudaError_t cudaMemcpy2DFromArray(void* dst, size_t dpitch, cudaArray_const_t src, size_t wOffset, size_t hOffset, size_t width, size_t height, enum cudaMemcpyKind kind);
 C2M_API cudaError_t cudaCreateTextureObject(cudaTextureObject_t* tex, const struct cudaResourceDesc* res, const struct cudaTextureDesc* desc, const struct cudaResourceViewDesc* view);
 C2M_API cudaError_t cudaDestroyTextureObject(cudaTextureObject_t tex);
 
@@ -293,10 +299,8 @@ template <class T> __host__ inline cudaError_t cudaMalloc(T** p, size_t n) { ret
 template <class T> __host__ inline cudaError_t cudaMallocManaged(T** p, size_t n, unsigned int f = cudaMemAttachGlobal) { return cudaMallocManaged((void**)p, n, f); }
 template <class T> __host__ inline cudaError_t cudaHostAlloc(T** p, size_t n, unsigned int f) { return cudaHostAlloc((void**)p, n, f); }
 template <class T> __host__ inline cudaError_t cudaMallocHost(T** p, size_t n, unsigned int f = 0) { return cudaHostAlloc((void**)p, n, f); }
-template <class T> __host__ inline cudaError_t cudaMallocAsync(T** p, size_t n, cudaStream_t) { return cudaMalloc((void**)p, n); }
 template <class T> __host__ inline cudaError_t cudaMallocPitch(T** p, size_t* pitch, size_t w, size_t h) { return cudaMallocPitch((void**)p, pitch, w, h); }
 template <class T> __host__ inline cudaError_t cudaHostGetDevicePointer(T** d, void* h, unsigned int f) { return cudaHostGetDevicePointer((void**)d, h, f); }
-__host__ inline cudaError_t cudaFreeAsync(void* p, cudaStream_t) { return cudaFree(p); }
 __host__ inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, enum cudaMemcpyKind k) { return cudaMemcpyAsync(d, s, n, k, 0); }
 __host__ inline cudaError_t cudaMemsetAsync(void* p, int v, size_t n) { return cudaMemsetAsync(p, v, n, 0); }
 __host__ inline cudaError_t cudaEventRecord(cudaEvent_t e) { return cudaEventRecord(e, 0); }
@@ -443,6 +447,8 @@ void* metal_buffer(const void* pointer, size_t* offset);
 }  // namespace c2m
 #endif
 
+#include "c2m_graph.h"
+
 /* file-scope __constant__ and __device__ variables */
 #ifdef C2M_PARSE
 template <class T> __host__ cudaError_t cudaMemcpyToSymbol(T& symbol, const void* src, size_t n, size_t offset = 0, enum cudaMemcpyKind kind = cudaMemcpyHostToDevice);
@@ -452,7 +458,6 @@ template <class T> __host__ cudaError_t cudaGetSymbolSize(size_t* n, const T& sy
 template <class F> __host__ cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes* a, F* f);
 extern "C" __host__ cudaError_t cudaConfigureCall(dim3 grid, dim3 block, size_t shared = 0, cudaStream_t stream = 0);
 extern "C" __host__ unsigned __cudaPushCallConfiguration(dim3 grid, dim3 block, size_t shared = 0, cudaStream_t stream = 0);
-extern "C" __host__ cudaError_t cudaLaunchKernel(const void* f, dim3 grid, dim3 block, void** args, size_t shared, cudaStream_t stream);
 #include "c2m_intrinsics.h"
 #include "c2m_device_api.h"
 #else
