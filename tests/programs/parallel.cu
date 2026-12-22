@@ -106,5 +106,18 @@ int main() {
 #ifndef C2M_CHECK
     CHECK(c2m::parallel::launched > before, "nothing ran on the GPU");
 #endif
+#if !defined(C2M_CHECK) && !defined(C2M_PARSE)
+    // a GPU that cannot run one of the kernels: found out before anything is touched, no error left behind, and the CPU does it
+    {
+        c2m::kernel missing("c2m_parallel", "no_such_kernel"), there("c2m_parallel", "sort_move_4_0");
+        CHECK(!missing.fits(256, 32), "a kernel that is not there"); CHECK(there.fits(256, 32), "a kernel that is"); CHECK(!there.fits(5000, 32) && !there.fits(256, 64), "too much to ask");
+        std::vector<int> h(5000); for (auto& x : h) x = (int)next();
+        thrust::device_vector<int> d(h.begin(), h.end()); const size_t so_far = c2m::parallel::launched;
+        c2m::parallel::lanes = 64; thrust::sort(d.begin(), d.end()); c2m::parallel::lanes = 32;
+        std::sort(h.begin(), h.end()); thrust::host_vector<int> r(d);
+        CHECK(std::equal(h.begin(), h.end(), r.begin()) && c2m::parallel::launched == so_far, "sorted by the CPU instead");
+        CHECK(cudaGetLastError() == cudaSuccess, "an error was left behind");
+    }
+#endif
     printf(g_failures ? "FAIL (%d)\n" : "PASS\n", g_failures); return g_failures != 0;
 }

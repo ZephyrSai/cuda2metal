@@ -411,6 +411,8 @@ inline arg runaway() { return {arg::runaway, nullptr, 0, nullptr, 0}; }
 class kernel {
 public:
     kernel(const char* library, std::string function) : library_(library), function_(std::move(function)), state_(nullptr) {}
+    /* can the GPU run it with so many threads per block, in warps of `lanes`? Leaves no error behind */
+    bool fits(unsigned threads, unsigned lanes);
     template <class... A> void dispatch(const launch& at, const A&... args) {
         const arg a[sizeof...(A) + 1] = {make_arg(args)...};
         run(at, a, sizeof...(A));

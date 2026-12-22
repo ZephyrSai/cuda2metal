@@ -380,12 +380,38 @@ struct KernelState {
     bool failed = false;
 };
 
+/* the kernel's pipeline, built the first time */
+KernelState* built(void** state, const char* library, const std::string& function) {
+    Context* c = ctx();
+    KernelState* k = (KernelState*)*state;
+    if (!k) {
+        *state = k = new KernelState;
+        id<MTLLibrary> lib = load_library(library);
+        NSError* e = nil;
+        if (lib) k->fn = [lib newFunctionWithName:@(function.c_str())];
+        if (k->fn) k->pso = [c->device newComputePipelineStateWithFunction:k->fn error:&e];
+        k->failed = !k->pso;
+        if (lib && k->failed) fprintf(stderr, "cuda2metal: kernel %s: %s\n", function.c_str(), k->fn ? e.localizedDescription.UTF8String : "not in the library");
+        if (c->trace && k->pso) fprintf(stderr, "[c2m] built %s (max %lu threads per block, SIMD width %lu)\n", function.c_str(),
+                                        (unsigned long)k->pso.maxTotalThreadsPerThreadgroup, (unsigned long)k->pso.threadExecutionWidth);
+    }
+    return k;
+}
+
 }  // namespace
 
 #define LOCK std::lock_guard<std::recursive_mutex> lock_(ctx()->mu)
 
 namespace c2m {
 
+bool kernel::fits(unsigned threads, unsigned lanes) {
+    LOCK;
+    if (ctx()->cpu_only || !ctx()->device) return false;
+    @autoreleasepool {
+        KernelState* k = built(&state_, library_, function_);
+        return !k->failed && threads <= k->pso.maxTotalThreadsPerThreadgroup && lanes == k->pso.threadExecutionWidth;
+    }
+}
 void kernel::run(const launch& at, const arg* args, unsigned n) {
     LOCK;
     if (known_stream(at.stream) && stream_of(at.stream)->capture) {       /* a step of a graph: keep a copy of everything it needs */
@@ -407,18 +433,7 @@ void kernel::run(const launch& at, const arg* args, unsigned n) {
     }
     @autoreleasepool {
         Context* c = ctx();
-        KernelState* k = (KernelState*)state_;
-        if (!k) {
-            state_ = k = new KernelState;
-            id<MTLLibrary> lib = load_library(library_);
-            NSError* e = nil;
-            if (lib) k->fn = [lib newFunctionWithName:@(function_.c_str())];
-            if (k->fn) k->pso = [c->device newComputePipelineStateWithFunction:k->fn error:&e];
-            k->failed = !k->pso;
-            if (lib && k->failed) fprintf(stderr, "cuda2metal: kernel %s: %s\n", function_.c_str(), k->fn ? e.localizedDescription.UTF8String : "not in the library");
-            if (c->trace && k->pso) fprintf(stderr, "[c2m] built %s (max %lu threads per block, SIMD width %lu)\n", function_.c_str(),
-                                            (unsigned long)k->pso.maxTotalThreadsPerThreadgroup, (unsigned long)k->pso.threadExecutionWidth);
-        }
+        KernelState* k = built(&state_, library_, function_);
         if (k->failed) { fail(cudaErrorInvalidKernelImage); return; }
         const size_t threads = (size_t)at.block.x * at.block.y * at.block.z;
         if (!threads || threads > 1024 || !at.grid.x || !at.grid.y || !at.grid.z) { fail(cudaErrorInvalidConfiguration); return; }

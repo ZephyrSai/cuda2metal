@@ -134,9 +134,9 @@ check/          the original kernels as CPU code, for `make check`; delete it wh
 
 ## How well it works
 
-**Correctness.** 68 tests. 14 programs run on the GPU and compare every result with the CPU: 34 math functions, every atomic, warp shuffles and votes, textures, streams, half precision, C++ features, cooperative groups, the libraries, and whole algorithms (sorting, prefix sums, matrix products, n-body). Emulated `double` matches the CPU **bit for bit** on 3.1 million cases for each of 12 operations.
+**Correctness.** 113 tests. 34 programs run on the GPU and compare every result with the CPU: the math functions, every atomic, warp shuffles and votes, textures, streams, graphs, half precision, C++ features, cooperative groups, the libraries, and whole algorithms (sorting, prefix sums, matrix products, n-body). Emulated `double` matches the CPU **bit for bit** on 3.1 million cases for each of 12 operations.
 
-**Coverage.** I ran it over [HeCBench](https://github.com/zjin-lcf/HeCBench), 578 CUDA programs written by other people, with no changes to any of them:
+**Coverage.** I ran version 0.2.0 over [HeCBench](https://github.com/zjin-lcf/HeCBench), 578 CUDA programs written by other people, with no changes to any of them. Version 0.3.0 closes many of the gaps but has not been measured yet:
 
 | | Programs |
 |---|---|
