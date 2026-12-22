@@ -306,6 +306,31 @@ class Output(unittest.TestCase):
         self.assertIn("Ring<T>::Ring(device T* q) : p(q) {}", m)
         self.assertIn("T Ring<T>::at(thread const int* i) const", m)
 
+    def test_lambda_becomes_a_named_struct(self):
+        p, m, h = translate("template <class F> __global__ void k(int* a, F f) { a[0] = f(1); }\nvoid go(int* a, int by) { k<<<1, 1>>>(a, [=] __device__ (int x) { return x + by; }); }")
+        self.assertIn("struct lambda_1 {\n    int by;\n    int operator()(int x) const { return x + by; }\n};", m)
+        self.assertIn('[[host_name("k_lambda_1")]] kernel decltype(k<lambda_1>) k<lambda_1>;', m)
+        self.assertLess(m.index("struct lambda_1"), m.index("k<lambda_1>"))
+        self.assertIn("k(c2m::launch(1, 1), a, c2m::lambda<1>([=] __device__ (int x) { return x + by; }));", h)
+        self.assertEqual(p.diags.items, [])
+
+    def test_functor_that_uses_the_thread_index(self):
+        p, m, h = translate("struct F { int k; __device__ int operator()(int x) const { return x * k + threadIdx.x; } };\n__global__ void k(int* a, F f) { a[0] = f(1) + F{2}(3); }")
+        self.assertIn("a[0] = f(threadIdx, 1) + F{2}(threadIdx, 3);", m)
+        self.assertEqual(p.diags.items, [])
+
+    def test_functors_called_from_one_place_take_the_same_arguments(self):
+        p, m, h = translate("struct A { __device__ int operator()(int x) const { return x; } };\nstruct B { __device__ int operator()(int x) const { return x + blockDim.x; } };\n"
+                            "template <class F> __global__ void k(int* a, F f) { a[0] = f(1); }\nvoid go(int* a) { k<<<1, 1>>>(a, A()); k<<<1, 1>>>(a, B()); }")
+        self.assertIn("a[0] = f(blockDim, 1);", m)
+        self.assertIn("int operator()(uint3 blockDim, int x) const { return x; }", m)
+
+    def test_lambda_that_only_the_gpu_can_run(self):
+        """the host has no __device__ functions, but it still has to hand over what the lambda captured, in the same order"""
+        p, m, h = translate("template <class F> __global__ void k(F f) { f(1); }\n__device__ float g(float x) { return x; }\nvoid go(float* a, int by) { k<<<1, 1>>>([=, n = by + 1] __device__ (int x) { a[x] = g(by) + n + threadIdx.x; }); }")
+        self.assertIn("c2m::lambda<1, c2m::types<>, 8u>([n = by + 1, a, by] __device__ (int x) -> void { c2m::gpu_only(); })", h)
+        self.assertIn("struct lambda_1 {\n    int n;\n    device float* a;\n    int by;\n", m)
+
     def test_kernel_names(self):
         self.assertEqual(variant_name("scale", ["unsigned long long", "-3", "View<float, 4>"]), "scale_unsigned_long_long__3_View_float_4")
         _, m, _ = translate("template <typename T> __global__ void k(T* a) { a[0] = 1; }\nvoid go() { k<int><<<1, 1>>>(nullptr); k<unsigned char><<<1, 1>>>(nullptr); }")
@@ -337,7 +362,7 @@ SAMPLES = {
     "C2M111": "struct L { int i; __device__ L() { i = threadIdx.x; } }; __global__ void k(int* a) { L l; a[l.i] = 1; }",
     "C2M112": "__global__ void k(int* a) { __trap(); }",
     "C2M113": "__device__ void inc(float& x) { x += 1; } __global__ void k(float4* a) { float4 v = a[0]; inc(v.x); a[0] = v; }",
-    "C2M115": "template <class F> __global__ void k(int* a, F f) { a[0] = f(1); } void go(int* a) { k<<<1, 1>>>(a, [=] __device__ (int x) { return x + 1; }); }",
+    "C2M115": "template <class F> __global__ void k(int* a, F f) { a[0] = f(1); } void go(int* a, int y) { k<<<1, 1>>>(a, [&] __device__ (int x) { return x + y; }); }",
     "C2M116": "__global__ void k(unsigned long long* a) { atomicCAS(a, 1ull, 2ull); }",
     "C2M117": "__global__ void k(double* a) { atomicAdd(a, 1.0); }",
     "C2M118": "__device__ int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } __global__ void k(int* a) { a[0] = fib(a[0]); }",

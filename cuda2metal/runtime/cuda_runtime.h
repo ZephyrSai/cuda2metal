@@ -360,6 +360,13 @@ template <class T> arg make_arg(const T& v) {
     else return {arg::bytes, (const void*)&v, sizeof(T), nullptr, 0};
 }
 inline arg make_arg(const arg& a) { return a; }
+/* a lambda for a kernel. The compiler's own name for its type cannot be written in a Metal file, so the translator numbers it.
+ * T: the arguments of the templates around it; P: where in it there are pointers */
+template <class... T> struct types {};
+[[noreturn]] inline void gpu_only() { fputs("cuda2metal: this lambda uses __device__ functions, so only a kernel can call it\n", stderr); abort(); }
+template <class L, int N, class T, unsigned... P> struct lambda_t : L { lambda_t(L l) : L(std::move(l)) {} };
+template <int N, class T = types<>, unsigned... P, class L> lambda_t<L, N, T, P...> lambda(L l) { return lambda_t<L, N, T, P...>(std::move(l)); }
+template <class L, int N, class T, unsigned... P> arg make_arg(const lambda_t<L, N, T, P...>& v) { static const unsigned at[] = {P..., 0}; return {arg::bytes, (const void*)&v, sizeof(L), at, (unsigned)sizeof...(P)}; }
 template <unsigned N, class T> arg with_pointers(const T& v, const unsigned (&fields)[N]) { return {arg::bytes, (const void*)&v, sizeof(T), fields, N}; }
 template <class T> arg symbol(T& v) { return {arg::symbol, (const void*)&v, sizeof(T), nullptr, 0}; }
 
@@ -399,11 +406,18 @@ private:
 };
 
 /* names of kernel template instantiations: variant("scale", {type_name<float>(), value_name(4)}) is "scale_float_4" */
-template <class T> std::string type_name() {
-    const std::string s = __PRETTY_FUNCTION__;
-    const size_t a = s.rfind("[T = ");
-    return s.substr(a + 5, s.size() - a - 6);
-}
+template <class T> struct name_of {
+    static std::string get() {
+        const std::string s = __PRETTY_FUNCTION__;
+        const size_t a = s.rfind("[T = ");
+        return s.substr(a + 5, s.size() - a - 6);
+    }
+};
+template <class V, V v> struct name_of<std::integral_constant<V, v>> { static std::string get() { return std::to_string((long long)v); } };
+template <class L, int N, class... T, unsigned... P> struct name_of<lambda_t<L, N, types<T...>, P...>> {
+    static std::string get() { std::string s = "lambda_" + std::to_string(N); ((s += "_" + name_of<T>::get()), ...); return s; }
+};
+template <class T> std::string type_name() { return name_of<T>::get(); }
 template <class V> std::string value_name(V v) { return std::to_string((long long)v); }
 inline std::string variant(const char* base, std::initializer_list<std::string> args) {
     std::string s = base, out;

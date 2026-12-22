@@ -128,11 +128,43 @@ class Variant:
         self.flags = set()
         self.diags = []
         self.in_macro = []
+        self.constants = {}         # for lambdas: constants of the host function around it
         self.samples = []           # cursors of the instantiations merged here
 
     def need(self, h):
         if h not in self.hidden:
             self.hidden.append(h)
+
+
+class Lambda:
+    """a lambda written on the host and handed to a kernel. `owner`: the function it is in, as instantiated"""
+
+    def __init__(self, expr, owner):
+        self.expr, self.owner, self.number, self.name, self.pointers = expr, owner, 0, "", []
+        self.closure = expr.type.canonical.decl
+        self.captured = {}          # where the variable is declared -> (name, field)
+        self.params = []            # what the templates around it are given: (name, value or None, type or None)
+        self.problem = ""
+        # a captured variable's field is where the lambda names it: in the brackets, or at its first use
+        named = {x.location[:2]: x for x in expr.walk() if x.kind in ("VariableRef", "DeclRefExpr")}
+        for f in expr.type.canonical.fields:
+            source = named.get(f.location[:2])
+            if source is None:
+                self.problem = "it captures `this`"
+            elif f.type.is_reference:
+                self.problem = "it captures %s by reference" % source.name
+            else:
+                self.captured[source.referenced.location[:2]] = (source.name, f)
+        for c in (owner.parent, owner):
+            t = c.template
+            if t.null:
+                continue
+            names = [k for k in (t if t.definition.null else t.definition).kids if k.kind in ("TemplateTypeParameter", "NonTypeTemplateParameter", "TemplateTemplateParameter")]
+            for k, a, ty in zip(names, c.template_args, c.template_types):
+                if a is None or not k.name:
+                    self.problem = "it is in a template with parameters that cannot be named"
+                else:
+                    self.params.append((k.name, None if ty is not None else a, ty))
 
 
 class Unit:
@@ -321,6 +353,7 @@ class Unit:
     def _find_kernels(self):
         """plain kernels, plus each instantiation of a kernel template that some launch asks for"""
         found, seen, queue = {}, set(), []
+        exprs, self.lambdas = {}, {}
         for i in self.items:
             if i.kind != "func":
                 continue
@@ -337,6 +370,8 @@ class Unit:
         while queue:
             c = queue.pop()
             for x in c.walk():
+                if x.kind == "LambdaExpr":
+                    exprs[x.type.canonical.decl.usr] = (x, c)
                 if x.kind not in ("DeclRefExpr", "MemberRefExpr", "CallExpr", "OverloadedDeclRef"):
                     continue
                 r = x.referenced
@@ -357,6 +392,22 @@ class Unit:
         for u, c in found.items():
             self.kernels.append(c)
         self.kernels.sort(key=lambda c: (self.order(*c.start[:2]), c.usr))
+        for k in self.kernels:
+            for t in [p.type for p in k.args] + [t for t in k.template_types if t is not None]:
+                u = t.canonical.decl.usr
+                if u in exprs and u not in self.lambdas:
+                    self.lambdas[u] = Lambda(*exprs[u])
+        for lam in self.lambdas.values():
+            for x in lam.expr.kids[-1].walk():
+                if x.kind == "LambdaExpr" and x.type.canonical.decl.usr in self.lambdas:
+                    self.lambdas[x.type.canonical.decl.usr].problem = "it is inside another one"
+        places = sorted({lam.expr.start[:2] for lam in self.lambdas.values()}, key=lambda p: self.order(*p))
+        for lam in self.lambdas.values():
+            lam.number = places.index(lam.expr.start[:2]) + 1
+
+    def lambda_of(self, t):
+        d = t.canonical.decl
+        return self.lambdas.get(d.usr) if not d.null else None
 
     def function(self, cursor):
         loc = cursor.location[:2]
@@ -408,6 +459,17 @@ class Unit:
             grew = False
             for f in self.functions.values():
                 for v in f.variants.values():
+                    at = {}
+                    for _o, paren, callee, _a in v.calls:
+                        if paren:
+                            at.setdefault(paren, []).append(callee.variant)
+                    for several in at.values():     # f(i) in a template, with one functor and then another: one text for both
+                        if len(several) > 1:
+                            for h in [h for c in several for h in c.hidden]:
+                                for c in several:
+                                    if h not in c.hidden:
+                                        c.hidden.append(h)
+                                        grew = True
                     for _o, _p, callee, _a in v.calls:
                         for h in callee.variant.hidden:
                             if h not in v.hidden:
@@ -593,6 +655,7 @@ class Flow:
         self.ret_ref = cursor.kind != "CXXConstructor" and cursor.result.is_reference
         self.ret_locs, self.int_double, self.callee = [], [], None
         self.running = False
+        self.closure = unit.lambdas.get(cursor.parent.usr) if self.fn.name == "operator()" else None
         for i, p in enumerate(cursor.args):
             lv = unit.opened(spaces[i], p.type)
             byval = not fn.kernel and unit.by_value(fn, i, p)
@@ -611,6 +674,10 @@ class Flow:
                 self.hidden, self.flags, self.double, self.in_macro, self.unused = [], set(), False, [], set()
                 self.ret_locs, self.int_double = [], []
                 self.local_guard, self.in_lambda, self.guarded_lambda = False, False, False
+                if self.closure:
+                    f, s, _ = self.closure.expr.start
+                    if self.macro_at(f, s):
+                        self.in_macro.append((True, self.macro_at(f, s)))
                 for p in self.cursor.args:
                     self._note_type(p.type)
                 if self.cursor.kind != "CXXConstructor":
@@ -776,8 +843,7 @@ class Flow:
                 self.edit(file, t.end, t.end, ">" if wrap[i] else " %s " % lv[m - 2 - i])
         return True
 
-    def header(self, cursor):
-        """edits for a signature; used for the definition and again for each separate declaration"""
+    def header_params(self, cursor):
         f = cursor.start[0]
         src = self.unit.src(f)
         for i, p in enumerate(cursor.params):
@@ -794,6 +860,12 @@ class Flow:
                 arr = src.next(loc + len(p.name))
                 self.place(f, s, loc, list(lv), bool(arr and arr.text == "[" and arr.start < e))
             self.retype(f, s, loc, key_in(lv))
+
+    def header(self, cursor):
+        """edits for a signature; used for the definition and again for each separate declaration"""
+        self.header_params(cursor)
+        f = cursor.start[0]
+        src = self.unit.src(f)
         name = cursor.location[1]
         s = self.type_start(cursor)
         owner = self.owner_start(cursor)
@@ -1108,9 +1180,25 @@ class Flow:
                     k += 1
                 self.unit.unique[h[1]] = n
 
+    def _capture(self, r, e):
+        """a variable of the host function around a lambda"""
+        name, field = self.closure.captured.get(r.location[:2], (None, None))
+        if name:
+            shape = self.unit.shape(field.type)
+            self._note_type(field.type)
+            return (self.this, ["device"] * levels_of(field.type) + ([shape.everywhere("device")] if shape else []))
+        value = r.value                         # a constant is not captured
+        if value is None:
+            self.diag("C2M115", e, "it uses %s" % r.name)
+        else:
+            self.variant.constants[r.name] = (r.type, value)
+        return ("thread", [])
+
     def _DeclRefExpr(self, e):
         r = e.referenced
         loc = r.location[:2]
+        if self.closure and loc not in self.vars and r.kind in ("VarDecl", "ParmDecl") and r.parent.kind in FUNCS and not r.is_static:
+            return self._capture(r, e)
         if loc in self.vars:
             lv = self.vars[loc]
             if loc in self.shared:
@@ -1489,7 +1577,7 @@ class Flow:
         if not project:
             return self._library_call(e, r, name, args)
         w = r if d.null else d
-        implicit = w.parent.kind in RECORDS and w.location[:2] == w.parent.location[:2]     # the compiler's own copy, assignment...
+        implicit = name != "operator()" and w.parent.kind in RECORDS and w.location[:2] == w.parent.location[:2]     # the compiler's own copy, assignment...
         if implicit or d.null or (not any(k.kind == "CompoundStmt" for k in d.kids)):
             seen = [self.ev(a) for a in args]
             shapes = [x for x in (shape_in(lv) for _loc, lv in seen) if x]
@@ -1512,7 +1600,7 @@ class Flow:
         if d.is_virtual:
             self.diag("C2M102", e, name)
         # the object a method is called on
-        this, shape, head = None, None, (e.kids[0] if e.kids else None)
+        this, shape, head, obj = None, None, (e.kids[0] if e.kids else None), None
         method = d.kind in ("CXXMethod", "CXXConversion") and not d.is_static_method
         if method:
             if name.startswith("operator") and (len(args) == len(d.args) + 1):
@@ -1592,7 +1680,12 @@ class Flow:
             src = self.unit.src(f)
             at = head.start[1] if head is not None and d.kind != "CXXConstructor" else s
             h = self._peel(head) if head is not None else None
-            if h is not None and h.kind in ("DeclRefExpr", "MemberRefExpr"):
+            if name == "operator()" and obj is not None:
+                at = obj.end[1] if obj.start[0] == f else len(src.text)
+                if self.macro_at(f, s):
+                    self.in_macro.append((lambda: bool(cx.variant.hidden), self.macro_at(f, s)))
+                    at = len(src.text)
+            elif h is not None and h.kind in ("DeclRefExpr", "MemberRefExpr"):
                 at = h.location[1] + len(name)
                 if src.text[h.location[1]:at] != name:
                     if self.macro_at(f, h.location[1]):

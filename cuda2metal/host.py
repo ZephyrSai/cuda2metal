@@ -1,7 +1,7 @@
 """Prints the host side: the original source with kernels replaced by functions that launch the Metal version."""
 import re
 
-from .analyze import FUNCS, RECORDS, levels_of, own_fields, strip
+from .analyze import BUILTIN_VARS, FUNCS, RECORDS, levels_of, own_fields, strip
 from .lexer import Edits, Source, lex
 from .metal import KEYWORDS
 
@@ -22,7 +22,7 @@ def pointer_fields(t, base=0):
     d = t.decl
     d = d if d.definition.null else d.definition
     for f in own_fields(d):
-        off = t.offset_of(f.name)
+        off = f.field_offset
         if off >= 0:
             out += pointer_fields(f.type, base + off // 8)
     return out
@@ -44,7 +44,7 @@ def value_layout(t, base=0, out=None):
             return None
         else:
             for f in own_fields(d):
-                off = t.offset_of(f.name)
+                off = f.field_offset
                 if off >= 0:
                     value_layout(f.type, base + off // 8, out)
     elif t.spelling.replace("const ", "").replace("volatile ", "") in ("float", "double"):
@@ -71,6 +71,52 @@ class HostWriter:
             self._launches(f)
             if check:
                 self._shared_for_cpu(f)
+        self._lambdas()                     # after the launches: a lambda can be the first argument of one
+
+    def _lambdas(self):
+        """[=] __device__ (int i) {...} -> c2m::lambda<1>(...): Metal has to call its type by a name that both sides know"""
+        done = set()
+        for lam in self.unit.lambdas.values():
+            f, s, _ = lam.expr.start
+            if lam.problem or (f, s) in done:
+                continue
+            done.add((f, s))
+            about = ["%d" % lam.number]
+            if lam.params or lam.pointers:
+                about.append("c2m::types<%s>" % ", ".join(n if value is None else "std::integral_constant<decltype(%s), %s>" % (n, n) for n, value, _type in lam.params))
+            self._e(f).insert(s, "c2m::lambda<%s>(" % ", ".join(about + ["%du" % p for p in lam.pointers]))
+            self._e(f).insert(lam.expr.end[1], ")", first=True)
+            if not self.check and self._gpu_only(lam.expr.kids[-1]):
+                self._stub(f, s, lam)
+
+    def _gpu_only(self, body):
+        """does it use something the host does not have?"""
+        for x in body.walk():
+            r = x.referenced if x.kind in ("DeclRefExpr", "MemberRefExpr") else None
+            if r is not None and not r.null and (r.kind in FUNCS or r.kind == "VarDecl"):
+                d = r if r.definition.null else r.definition
+                if self.device_only(d) or (r.kind == "VarDecl" and r.name in BUILTIN_VARS):
+                    return True
+        return False
+
+    def _stub(self, f, s, lam):
+        """what the lambda captures stays, named one by one so that the order is the same; its code runs on the GPU only"""
+        src = self.unit.src(f)
+        close = src.match(src.next(s, "[").start) - 1
+        text, start, depth = {}, src.next(s, "[").end, 0
+        for t in src.between(start, close + 1):
+            depth += (t.text in "([{") - (t.text in ")]}" and t.start != close)
+            if (t.text == "," and not depth) or t.start == close:
+                first = src.next(start)
+                if first.kind == "ident":
+                    text[first.text] = src.text[start:t.start].strip()
+                start = t.end
+        body = lam.expr.kids[-1]
+        self._e(f).replace(src.next(s, "[").end, close, ", ".join(text.get(n, n) for n, _field in lam.captured.values()))
+        fn = next((c for c in lam.closure.kids if c.name.startswith("operator()")), None)
+        said = any(t.text == "->" for t in src.between(close, body.start[1]))
+        result = "" if said or fn is None or fn.kind != "CXXMethod" else "-> %s " % fn.result.spelling
+        self._e(f).replace(body.start[1], body.end[1], result + "{ c2m::gpu_only(); }")
 
     def _shared_for_cpu(self, file):
         """extern __shared__ T x[]: memory the launch asked for"""
@@ -173,7 +219,7 @@ class HostWriter:
         sample = list(fn.variants.values())[0].samples[0] if fn and fn.variants else None
         for i, n in enumerate(names):
             off = []
-            if sample is not None and not sample.args[i].type.is_pointer:
+            if sample is not None and not sample.args[i].type.is_pointer and not self.unit.lambda_of(sample.args[i].type):
                 off = pointer_fields(sample.args[i].type)
             args.append("c2m::with_pointers(%s, {%s})" % (n, ", ".join("%du" % o for o in off)) if off else n)
         v = list(fn.variants.values())[0] if fn and fn.variants else None

@@ -83,6 +83,7 @@ _API = {
     "clang_Type_getSizeOf": (_LL, [_Type]),
     "clang_Type_getAlignOf": (_LL, [_Type]),
     "clang_Type_getOffsetOf": (_LL, [_Type, C.c_char_p]),
+    "clang_Cursor_getOffsetOfField": (_LL, [_Cursor]),
     "clang_Type_visitFields": (_U, [_Type, _FIELD, _P]),
     "clang_CXXMethod_isStatic": (_U, [_Cursor]),
     "clang_CXXMethod_isConst": (_U, [_Cursor]),
@@ -231,9 +232,6 @@ class Type:
         _lib.clang_Type_visitFields(self.raw, _FIELD(add), None)
         return out
 
-    def offset_of(self, field):
-        return _lib.clang_Type_getOffsetOf(self.raw, field.encode())
-
     @property
     def const(self):
         return bool(_lib.clang_isConstQualifiedType(self.raw))
@@ -290,7 +288,12 @@ class Cursor:
 
     @property
     def usr(self):
-        return _text(_lib.clang_getCursorUSR(self.raw))
+        """a name for what is declared, the same for every declaration of it"""
+        u = _text(_lib.clang_getCursorUSR(self.raw))
+        if "@Sa" in u:              # lambdas and unnamed structs in one function all get the same one
+            d = _lib.clang_getCursorDefinition(self.raw)
+            u += "#%x" % ((self.raw if _lib.clang_Cursor_isNull(d) else d).data[0] or 0)
+        return u
 
     @property
     def type(self):
@@ -332,6 +335,17 @@ class Cursor:
             else:
                 out.append(None)
         return out
+
+    @property
+    def template_types(self):
+        """the type arguments, None in the place of others"""
+        return [Type(_lib.clang_Cursor_getTemplateArgumentType(self.raw, i)) if _lib.clang_Cursor_getTemplateArgumentKind(self.raw, i) == 1 else None
+                for i in range(max(0, _lib.clang_Cursor_getNumTemplateArguments(self.raw)))]
+
+    @property
+    def field_offset(self):
+        """of a field, in bits; negative if it has none"""
+        return _lib.clang_Cursor_getOffsetOfField(self.raw)
 
     @property
     def args(self):
@@ -403,13 +417,20 @@ class Cursor:
         return BINARY.get(_lib.clang_getCursorBinaryOperatorKind(self.raw), "")
 
     @property
-    def float_value(self):
+    def value(self):
+        """of a constant: an int or a float"""
         r = _lib.clang_Cursor_Evaluate(self.raw)
         if not r:
             return None
-        v = _lib.clang_EvalResult_getAsDouble(r) if _lib.clang_EvalResult_getKind(r) == 2 else None
+        k = _lib.clang_EvalResult_getKind(r)
+        v = _lib.clang_EvalResult_getAsDouble(r) if k == 2 else _lib.clang_EvalResult_getAsLongLong(r) if k == 1 else None
         _lib.clang_EvalResult_dispose(r)
         return v
+
+    @property
+    def float_value(self):
+        v = self.value
+        return v if isinstance(v, float) else None
 
     @property
     def attrs(self):
