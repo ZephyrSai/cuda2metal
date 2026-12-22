@@ -4,6 +4,15 @@
 C2M_API cudaError_t cudaLaunchKernel(const void* f, struct dim3 grid, struct dim3 block, void** args, size_t shared, cudaStream_t stream);
 C2M_API cudaError_t cudaLaunchCooperativeKernel(const void* f, struct dim3 grid, struct dim3 block, void** args, size_t shared, cudaStream_t stream);
 
+enum cudaLaunchAttributeID { cudaLaunchAttributeIgnore = 0, cudaLaunchAttributeClusterDimension = 1, cudaLaunchAttributeCooperative = 2 };
+typedef union { char pad[64]; struct dim3Pod { unsigned int x, y, z; } clusterDim; int cooperative; } cudaLaunchAttributeValue;
+typedef struct { enum cudaLaunchAttributeID id; cudaLaunchAttributeValue val; } cudaLaunchAttribute;
+typedef struct { struct dim3 gridDim, blockDim; size_t dynamicSmemBytes; cudaStream_t stream; cudaLaunchAttribute* attrs; unsigned int numAttrs; } cudaLaunchConfig_t;
+C2M_API cudaError_t c2mCheckLaunchAttributes(const cudaLaunchConfig_t* config);
+#ifdef C2M_PARSE
+template <class... E, class... A> __host__ cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* config, void (*kernel)(E...), A&&... args);
+#endif
+
 typedef struct c2mGraph* cudaGraph_t;
 typedef struct c2mGraphNode* cudaGraphNode_t;
 typedef struct c2mGraphExec* cudaGraphExec_t;
@@ -95,5 +104,10 @@ private:
 };
 /* the module that "path/name.ptx" (or .cubin, .fatbin) was made from; null if name.cu is not part of the program */
 const char* module(const char* file);
+}
+template <class... E, class... A> inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void (*kernel)(const c2m::launch&, E...), A&&... args) {
+    if (cudaError_t e = c2mCheckLaunchAttributes(c)) return e;
+    kernel(c2m::launch(c->gridDim, c->blockDim, c->dynamicSmemBytes, c->stream), std::forward<A>(args)...);
+    return cudaPeekAtLastError();
 }
 #endif
