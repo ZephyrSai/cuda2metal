@@ -241,12 +241,39 @@ inline void atomicMax(device ulong* p, ulong v) { atomic_max_explicit((device at
     inline void __nv_atomic_store_n(AS T* p, T v, int) { atomic_store_explicit((AS AT*)p, v, memory_order_relaxed); }
 C2M_LOADSTORE(device, int, atomic_int) C2M_LOADSTORE(device, uint, atomic_uint) C2M_LOADSTORE(threadgroup, int, atomic_int) C2M_LOADSTORE(threadgroup, uint, atomic_uint)
 #undef C2M_LOADSTORE
+/* aligned 64-bit reads and writes are single accesses */
+#define C2M_LOADSTORE(AS)                                                                                                  \
+    inline float __nv_atomic_load_n(AS float* p, int) { return as_type<float>(atomic_load_explicit((AS atomic_uint*)p, memory_order_relaxed)); }      \
+    inline void __nv_atomic_store_n(AS float* p, float v, int) { atomic_store_explicit((AS atomic_uint*)p, as_type<uint>(v), memory_order_relaxed); } \
+    inline float atomicCAS(AS float* p, float expect, float v) { return as_type<float>(atomicCAS((AS uint*)p, as_type<uint>(expect), as_type<uint>(v))); } \
+    inline long __nv_atomic_load_n(AS long* p, int) { return *(AS volatile long*)p; }                                       \
+    inline ulong __nv_atomic_load_n(AS ulong* p, int) { return *(AS volatile ulong*)p; }                                    \
+    inline void __nv_atomic_store_n(AS long* p, long v, int) { *(AS volatile long*)p = v; }                                 \
+    inline void __nv_atomic_store_n(AS ulong* p, ulong v, int) { *(AS volatile ulong*)p = v; }
+C2M_LOADSTORE(device) C2M_LOADSTORE(threadgroup)
+#undef C2M_LOADSTORE
 #define atomicAdd_block atomicAdd
 #define atomicAdd_system atomicAdd
+#define atomicSub_block atomicSub
+#define atomicSub_system atomicSub
+#define atomicExch_block atomicExch
 #define atomicExch_system atomicExch
-#define atomicCAS_system atomicCAS
-#define atomicMax_system atomicMax
+#define atomicMin_block atomicMin
 #define atomicMin_system atomicMin
+#define atomicMax_block atomicMax
+#define atomicMax_system atomicMax
+#define atomicAnd_block atomicAnd
+#define atomicAnd_system atomicAnd
+#define atomicOr_block atomicOr
+#define atomicOr_system atomicOr
+#define atomicXor_block atomicXor
+#define atomicXor_system atomicXor
+#define atomicInc_block atomicInc
+#define atomicInc_system atomicInc
+#define atomicDec_block atomicDec
+#define atomicDec_system atomicDec
+#define atomicCAS_block atomicCAS
+#define atomicCAS_system atomicCAS
 
 /* ------------------------------------------------------------------ warp operations
  * A warp is a 32-lane SIMD group. simdLane is the kernel's [[thread_index_in_simdgroup]]; the translator passes it

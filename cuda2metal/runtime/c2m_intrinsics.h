@@ -3,6 +3,12 @@
  * cuda2metal_device.h and cuda_runtime.h include it; cuda2metal_double.h includes it again for the double half. */
 #ifndef C2M_INTRINSICS
 #define C2M_INTRINSICS
+/* the names that cuda/atomic uses for how strict an operation is, and among whom */
+namespace cuda {
+namespace std { enum memory_order { memory_order_relaxed = 0, memory_order_consume = 1, memory_order_acquire = 2, memory_order_release = 3, memory_order_acq_rel = 4, memory_order_seq_cst = 5 }; }
+using std::memory_order; using std::memory_order_relaxed; using std::memory_order_consume; using std::memory_order_acquire; using std::memory_order_release; using std::memory_order_acq_rel; using std::memory_order_seq_cst;
+enum thread_scope { thread_scope_system = 0, thread_scope_device = 1, thread_scope_block = 2, thread_scope_thread = 3 };
+}
 /* its neighbour, and what kind of number it is. tiny: small enough for an error term to vanish, as Apple GPUs have no subnormal floats */
 #define C2M_REAL_FLOAT                                                                                                                                     \
     static C2M_FN float step(float x, bool up) { const unsigned b = bits_of(x); return !(b << 1) ? of_bits(up ? 1u : 0x80000001u) : of_bits(up == !(b >> 31) ? b + 1 : b - 1); } \

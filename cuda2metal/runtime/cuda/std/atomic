@@ -1,0 +1,4 @@
+/* cuda/std/atomic for macOS: see ../c2m_atomic.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include "../c2m_atomic.h"
+#include "c2m_std.h"

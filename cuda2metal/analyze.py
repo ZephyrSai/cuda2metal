@@ -8,6 +8,7 @@ import os
 import re
 
 from . import clang
+from .diagnostics import CODES, STOP
 from .lexer import Edits, Macro, Source, expand_macros, lex
 from .shapes import Key, Shape, key_in, shape_in, spaces_in, suffix
 
@@ -194,7 +195,7 @@ class Unit:
         tu, errors, self.includes, self.skipped = clang.parse(self.path, PARSE_ARGS + args, self.expanded)
         self.tu = tu
         # Thrust's algorithms run on the host here and may call functions written for the device only
-        self.errors = [t for s, t in errors if s >= 3 and not ("reference to __device__ function" in t and any(x in f for f in self.includes for x in ("/thrust/", "/cub/")))]
+        self.errors = [t for s, t in errors if s >= 3 and "reference to __device__ " not in t]      # only this parse sees device code in functions the host uses too
         self.items, self.by_file = [], {}
         raw = []
         self._collect(tu, (), raw)
@@ -660,6 +661,7 @@ class Flow:
         self.unit, self.fn, self.variant, self.cursor, self.this = unit, fn, variant, cursor, this
         self.vars, self.shared, self.params, self.temps = {}, {}, {}, {}
         self.shape = unit.shape_of(shape.decl).fill(shape) if shape is not None else None      # of *this
+        self.passed = []
         self.ret = unit.blank(cursor.result) if cursor.kind != "CXXConstructor" else []
         self.ret_ref = cursor.kind != "CXXConstructor" and cursor.result.is_reference
         self.ret_locs, self.int_double, self.callee = [], [], None
@@ -704,6 +706,8 @@ class Flow:
         have = {(p, id(c.variant)) for _f, p, c, _a in v.calls}
         v.calls += [x for x in self.calls if x[1] is None or (x[1], id(x[2].variant)) not in have]
         v.literals += self.literals
+        if self.fn.file.startswith(KIT):        # a problem inside the kit's own headers belongs to the line that led there: _call
+            self.passed, self.diags = [d for d in self.diags if CODES[d[0]][0] == STOP], []
         v.diags += self.diags
         v.double |= self.double or (self.unit.strict and bool(self.literals))
         if self.int_double and self.literals and not v.double:
@@ -1466,6 +1470,14 @@ class Flow:
         k = kids[-1]
         loc, lv = self.ev(k)
         shape = shape_in(lv)
+        to = self._reference_cast(e)
+        if to:                                  # the same object under another name, not a copy
+            if shape and (record_of(t) is None or shape.decl.usr != record_of(t).usr):
+                shape = self.temp(e) if self.unit.is_split(record_of(t)) else None
+            lv = spaces_in(lv)[:n] + [None] * (n - len(spaces_in(lv)))
+            self.place(*to, [loc or ("thread" if self.settled else None)] + lv)
+            self.retype(*to, shape)
+            return (loc, lv + ([shape] if shape else []))
         if self.unit.is_split(record_of(t)):
             if not shape or shape.decl.usr != record_of(t).usr:
                 shape = self.temp(e)
@@ -1511,6 +1523,27 @@ class Flow:
         if t.is_reference:
             return (out[0], out[1:])
         return (None, out)
+
+    def _reference_cast(self, e):
+        """(T&)x and static_cast<T&>(x) have the type T, so only the text shows it: (file, start, end) of the type"""
+        f, s = self.spot(e)
+        if not self.unit.is_project(f) or e.kind == "CXXFunctionalCastExpr":
+            return None
+        src = self.unit.src(f)
+        if e.kind == "CStyleCastExpr":
+            if src.text[s] != "(":
+                return None
+            a, b = s + 1, src.match(s) - 1
+        else:
+            if not src.text.startswith(("reinterpret_cast", "static_cast", "const_cast"), s):
+                return None
+            a, depth, b = src.next(s, "<").end, 1, None
+            for tok in src.between(a, len(src.text)):
+                depth += {"<": 1, ">": -1, ">>": -2}.get(tok.text, 0)
+                if depth <= 0:
+                    b = tok.start
+                    break
+        return (f, a, b) if b and src.text[a:b].rstrip().endswith("&") else None
 
     _CStyleCastExpr = _CXXReinterpretCastExpr = _CXXStaticCastExpr = _CXXConstCastExpr = _cast
 
@@ -1667,6 +1700,8 @@ class Flow:
             self.callee = self._peel(head).start[:2]
             self.ev(head)
         fn = self.unit.function(d)
+        if d.location[0].startswith(KIT) and not self.fn.file.startswith(KIT):
+            self._atomic_object(e, d, name, this == "threadgroup" or (shape is not None and "threadgroup" in str(shape.key(True))))
         params = d.args
         for p in params:
             self._note_type(p.type)             # helper(0.1) must hand over all the digits if helper takes a double
@@ -1709,6 +1744,8 @@ class Flow:
             made = shape or self.temp(e) if d.kind == "CXXConstructor" else self.temp(e)
             return (None, [None] * nret + ([made] if made else []))
         cx = self.unit.analyze(d, tuple(spaces), this, shape.key(self.settled) if shape else None)
+        for code, _where, detail in cx.passed:
+            self.diag(code, e, detail)
         for loc, given in handed:               # what it stored through its arguments and through `this`
             self.agree(given, shape_in(cx.vars[loc]), e, back=False)
         if shape:
@@ -1812,6 +1849,21 @@ class Flow:
         t = src.next(o + len(name), "(")
         self.edits.insert(t.end, names + ("" if src.next(t.end).text == ")" else ", "), first=True)
 
+    def _atomic_object(self, e, d, name, shared):
+        """cuda::atomic<T> and atomic_ref<T>: what Metal cannot do with 64 bits"""
+        kinds = d.parent.template_types if d.parent.name.split("<")[0] in ("atomic", "atomic_ref") else []
+        t = kinds[0].canonical if kinds else None
+        if t is None or t.size != 8 or name in ("load", "store", "operator=", "is_lock_free") or d.kind in ("CXXConstructor", "CXXConversion"):
+            return
+        what = "%s on cuda::%s" % (name, d.parent.name.split("<")[0])
+        if t.spelling == "double":
+            self.diag("C2M117", e, what)
+        elif name in ("fetch_add", "fetch_sub", "operator+=", "operator-=", "operator++", "operator--"):
+            if e.start[:2] not in self.unused:
+                self.diag("C2M104", e, what + ": the value it returns is used")
+        elif name not in ("fetch_min", "fetch_max") or "unsigned" not in t.spelling or e.start[:2] not in self.unused or shared:
+            self.diag("C2M116", e, what)
+
     def _library_call(self, e, r, name, args):
         lvs = []
         head = e.kids[0] if e.kids else None
@@ -1835,7 +1887,10 @@ class Flow:
         if name.startswith("atomic") and args:
             t = args[0].type.canonical
             t = strip(t.pointee if t.is_pointer else t).spelling
-            if t.replace("volatile ", "") == "double":
+            if self.fn.file.startswith(KIT) and (t == "double" or "long" in t):    # reported where the program calls it: _atomic_object
+                if name in ("atomicMin", "atomicMax"):
+                    self.flags.add("atomic64minmax")
+            elif t.replace("volatile ", "") == "double":
                 self.diag("C2M117", e, "%s on double" % name)
             elif "long" in t:
                 op, unused = name.split("_")[0], e.start[:2] in self.unused

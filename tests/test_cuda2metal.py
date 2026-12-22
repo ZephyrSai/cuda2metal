@@ -389,6 +389,25 @@ class Messages(unittest.TestCase):
         self.assertEqual(p.diags.items, [])
 
 
+    def test_kit_headers(self):
+        """what goes wrong inside the kit's own headers is reported on the program's line, and remarks about them are not made"""
+        p, _, _ = translate("""#include <cuda/atomic>
+#include <cuda/std/array>
+__global__ void k(unsigned long long* a, short* b, double* d) {
+    cuda::atomic_ref<unsigned long long> x(a[0]);
+    a[1] = x.fetch_add(1);
+    x.fetch_max(2);
+    x += 3;
+    x.exchange(7);
+    cuda::atomic_ref<short> y(b[0]);
+    y.fetch_add(1);
+    cuda::std::array<double, 2> z{{1, 2}};
+    d[0] = z[0] + z.back();
+}""")
+        self.assertEqual({(code, line - HEAD.count("\n")) for code, (_f, line), _d, _k in p.diags.blocking}, {("C2M104", 5), ("C2M116", 8), ("C2M112", 10)})
+        self.assertFalse([w for _c, w, _d, _k in p.diags.items if "/runtime/" in w[0]])
+
+
 def message_test(code, text):
     def test(self):
         p, _, _ = translate(text)

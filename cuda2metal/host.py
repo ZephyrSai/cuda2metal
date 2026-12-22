@@ -64,6 +64,10 @@ class HostWriter:
                 for c in it.cursors:
                     if c.kind in RECORDS and not check:
                         self._record(it, c)
+            elif it.kind == "using" and it.cursors[0].kind == "UsingDeclaration" and not check:
+                named = [c for k in it.cursors[0].kids if k.kind == "OverloadedDeclRef" for c in k.candidates]
+                if named and all(c.kind in FUNCS and unit.is_project(c.location[0]) and self.device_only(c) for c in named):
+                    self._drop(it.file, it.start, it.end)
             elif it.kind == "var":
                 if not check and any("attribute(shared)" in c.attrs for c in it.cursors):
                     self._drop(it.file, it.start, it.end)
