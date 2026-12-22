@@ -458,22 +458,20 @@ inline uint __byte_perm(uint x, uint y, uint s) {
 }
 inline uint __funnelshift_l(uint lo, uint hi, uint s) { s &= 31; return s ? hi << s | lo >> (32 - s) : hi; }
 inline uint __funnelshift_r(uint lo, uint hi, uint s) { s &= 31; return s ? lo >> s | hi << (32 - s) : lo; }
+inline long labs(long x) { return abs(x); }
+inline long llabs(long x) { return abs(x); }
 inline int __float_as_int(float x) { return as_type<int>(x); }
 inline uint __float_as_uint(float x) { return as_type<uint>(x); }
 inline float __int_as_float(int x) { return as_type<float>(x); }
 inline float __uint_as_float(uint x) { return as_type<float>(x); }
-inline int __float2int_rz(float x) { return (int)x; }
-inline int __float2int_rn(float x) { return (int)rint(x); }
-inline int __float2int_rd(float x) { return (int)floor(x); }
-inline int __float2int_ru(float x) { return (int)ceil(x); }
-inline uint __float2uint_rz(float x) { return (uint)x; }
-inline uint __float2uint_rn(float x) { return (uint)rint(x); }
 #define C2M_LDG(AS) template <class T> inline T __ldg(AS const T* p) { return *p; }                                   \
     template <class T> inline T __ldcg(AS const T* p) { return *p; } template <class T> inline T __ldcs(AS const T* p) { return *p; }
 template <class T> inline void __stcg(device T* p, T v) { *p = v; }
 template <class T> inline void __stcs(device T* p, T v) { *p = v; }
 C2M_LDG(device) C2M_LDG(constant) C2M_LDG(threadgroup)
 #undef C2M_LDG
+
+#include "c2m_intrinsics.h"
 
 /* ------------------------------------------------------------------ float math */
 #define C2M_F1(N, E) inline float N(float x) { return E; }
@@ -489,13 +487,11 @@ C2M_F1(asinhf, precise::asinh(x)) C2M_F1(acoshf, precise::acosh(x)) C2M_F1(atanh
 C2M_F1(floorf, floor(x)) C2M_F1(ceilf, ceil(x)) C2M_F1(truncf, trunc(x)) C2M_F1(roundf, round(x)) C2M_F1(rintf, rint(x)) C2M_F1(nearbyintf, rint(x))
 C2M_F2(powf, precise::pow(x, y)) C2M_F2(atan2f, precise::atan2(x, y)) C2M_F2(fminf, precise::fmin(x, y)) C2M_F2(fmaxf, precise::fmax(x, y))
 C2M_F2(copysignf, copysign(x, y)) C2M_F2(fdimf, fdim(x, y)) C2M_F2(__fdividef, x / y)
-C2M_F2(__fadd_rn, x + y) C2M_F2(__fsub_rn, x - y) C2M_F2(__fmul_rn, x * y) C2M_F2(__fdiv_rn, x / y)
-C2M_F1(__fsqrt_rn, precise::sqrt(x)) C2M_F1(__frsqrt_rn, precise::rsqrt(x)) C2M_F1(__frcp_rn, 1.0f / x) C2M_F1(__saturatef, saturate(x))
+C2M_F1(__frsqrt_rn, precise::rsqrt(x)) C2M_F1(__saturatef, saturate(x))
 /* CUDA's __sinf family trades accuracy for speed, like Metal's fast:: */
 C2M_F1(__sinf, fast::sin(x)) C2M_F1(__cosf, fast::cos(x)) C2M_F1(__tanf, fast::tan(x)) C2M_F1(__expf, fast::exp(x)) C2M_F1(__exp10f, fast::exp10(x))
 C2M_F1(__logf, fast::log(x)) C2M_F1(__log2f, fast::log2(x)) C2M_F1(__log10f, fast::log10(x)) C2M_F2(__powf, fast::pow(x, y))
 inline float fmaf(float x, float y, float z) { return fma(x, y, z); }
-inline float __fmaf_rn(float x, float y, float z) { return fma(x, y, z); }
 inline long lrintf(float x) { return (long)rint(x); }
 inline long lroundf(float x) { return (long)round(x); }
 inline float ldexpf(float x, int e) { return ldexp(x, e); }
@@ -562,17 +558,109 @@ inline float erff(float x) {
     p = fma(p, a, 1.069614972e-01f); p = fma(p, a, 6.341961243e-01f); p = fma(p, a, 1.129203854e+00f); p = fma(p, a, -1.252934770e-04f);
     return copysign(1.0f - precise::exp(-p), x);
 }
-inline float erfcf(float x) {
-    if (x < 0.5f) return 1.0f - erff(x);
-    if (isnan(x)) return x;
-    if (x > 10.5f) return 0.0f;
+namespace c2m {
+/* exp(x*x) * erfc(x) for 0.5 <= x <= 10.5 */
+inline float erfcx_part(float x) {
     const float t = 1.0f / fma(x, 0.5f, 1.0f);
     float p = -3.199266415e-02f;
     p = fma(p, t, 7.410276834e-02f); p = fma(p, t, 4.901496626e-02f); p = fma(p, t, -2.565823195e-01f); p = fma(p, t, 1.417281993e-01f); p = fma(p, t, 2.314441223e-02f);
     p = fma(p, t, 1.917115687e-01f); p = fma(p, t, 2.444574032e-01f); p = fma(p, t, 2.822987904e-01f); p = fma(p, t, 2.820873203e-01f);
-    const float s = x * x, e = fma(x, x, -s);      /* x*x in two parts, so exp(-x*x) keeps its digits */
-    return p * t * precise::exp(-s) * (1.0f - e);
+    return p * t;
 }
+}
+inline float erfcf(float x) {
+    if (x < 0.5f) return 1.0f - erff(x);
+    if (isnan(x)) return x;
+    if (x > 10.5f) return 0.0f;
+    const float s = x * x, e = fma(x, x, -s);      /* x*x in two parts, so exp(-x*x) keeps its digits */
+    return c2m::erfcx_part(x) * precise::exp(-s) * (1.0f - e);
+}
+/* gamma: 1/gamma(1+t) = 1 + gamma_part(t) for t in -1/2..1/2 */
+namespace c2m {
+inline float gamma_part(float t) { float p = -0.00110136776f; p = fma(p, t, 0.00710791955f); p = fma(p, t, -0.00963192899f); p = fma(p, t, -0.0421802253f); p = fma(p, t, 0.166539103f); p = fma(p, t, -0.0420035124f); p = fma(p, t, -0.655878067f); p = fma(p, t, 0.577215672f); return p * t; }
+/* for x >= 8: log(gamma(x)), Stirling's series */
+inline float stirling(float x) { const float r = 1.0f / x, z = r * r; return fma(x - 0.5f, precise::log(x) - 1.0f, 0.418938547f + r * fma(fma(7.93650794e-4f, z, -2.77777778e-3f), z, 8.33333333e-2f)); }
+/* erfinv(x) / x, from w = -log(1 - x*x) */
+inline float erfinv_part(float w) {
+    if (w < 5.0f) { const float u = w - 2.5f; float p = -8.93192631e-09f; p = fma(p, u, 2.33359678e-08f); p = fma(p, u, 4.68131361e-07f); p = fma(p, u, -3.46398519e-06f); p = fma(p, u, -4.9724199e-06f); p = fma(p, u, 0.000218349393f); p = fma(p, u, -0.00125272642f); p = fma(p, u, -0.00417739293f); p = fma(p, u, 0.24664028f); p = fma(p, u, 1.50140941f); return p; }
+    const float s = precise::sqrt(w);
+    if (w < 20.0f) { const float u = s - 3.3499999f; float p = -2.79319302e-05f; p = fma(p, u, 5.70351986e-05f); p = fma(p, u, 5.72991412e-05f); p = fma(p, u, -0.00034545231f); p = fma(p, u, 0.00072216097f); p = fma(p, u, -0.00117468322f); p = fma(p, u, 0.00177663192f); p = fma(p, u, -0.00290857139f); p = fma(p, u, 0.00437962497f); p = fma(p, u, 1.00623f); p = fma(p, u, 3.18446159f); return p; }
+    const float u = 1.0f / s - 0.129999995f;
+    float p = -1180.5929f; p = fma(p, u, 230.50293f); p = fma(p, u, -24.6244564f); p = fma(p, u, 6.49479151f); p = fma(p, u, -2.56557226f); p = fma(p, u, 1.24773836f); p = fma(p, u, -0.221494079f); p = fma(p, u, -0.186052293f); p = fma(p, u, 0.98371464f); return p * s;
+}
+/* sum of squares without overflow: the largest, and the root of the rest over it */
+inline float norm4(float a, float b, float c, float d) {
+    a = fabs(a); b = fabs(b); c = fabs(c); d = fabs(d);
+    const float m = fmax(fmax(a, b), fmax(c, d));
+    if (isinf(a) || isinf(b) || isinf(c) || isinf(d)) return INFINITY;
+    if (!(m > 0.0f)) return a + b + c + d;
+    int e; frexp(m, e);
+    a = ldexp(a, -e); b = ldexp(b, -e); c = ldexp(c, -e); d = ldexp(d, -e);
+    return ldexp(precise::sqrt(fma(a, a, fma(b, b, fma(c, c, d * d)))), e);
+}
+}
+inline float tgammaf(float x) {
+    if (isnan(x) || x == INFINITY) return x;
+    if (x == 0.0f) return copysign(INFINITY, x);
+    if (x < 0.0f && x == rint(x)) return NAN;
+    if (x > 36.0f) return INFINITY;
+    if (x < -44.0f) return ((int)floor(x) & 1) ? -0.0f : 0.0f;
+    const int k = (int)rint(x);
+    const float g = 1.0f + c2m::gamma_part(x - (float)k);
+    float p = k > 0 ? 1.0f / g : 1.0f, e = 0.0f;
+    for (int j = k > 0 ? 1 : 0; j < (k > 0 ? k : 1 - k); ++j) { const float f = k > 0 ? x - (float)j : x + (float)j, q = p * f; e = fma(e, f, fma(p, f, -q)); p = q; }
+    if (k > 0) return isinf(p) ? p : p + e;
+    return 1.0f / ((p + e) * g);
+}
+inline float lgammaf(float x) {
+    if (isnan(x)) return x;
+    if (isinf(x) || (x <= 0.0f && x == rint(x))) return INFINITY;
+    if (x >= 8.0f) return c2m::stirling(x);
+    if (x < -8.0f) return -precise::log(fabs(x * precise::sinpi(x - rint(x)))) + 1.14472985f - c2m::stirling(-x);
+    const int k = (int)rint(x);
+    const float t = x - (float)k, part = c2m::gamma_part(t);
+    if (k == 2) return -log1pf((part - t) / (1.0f + t));
+    const float g = log1pf(part);
+    if (k == 1) return -g;
+    float p = 1.0f;
+    for (int j = k > 0 ? 1 : 0; j < (k > 0 ? k : 1 - k); ++j) p *= k > 0 ? x - (float)j : x + (float)j;
+    const float l = precise::log(fabs(p));
+    return (k > 0 ? l : -l) - g;
+}
+inline float erfinvf(float x) { const float a = fabs(x); return a < 1.0f ? x * c2m::erfinv_part(-precise::log((1.0f - a) * (1.0f + a))) : a == 1.0f ? copysign(INFINITY, x) : NAN; }
+inline float erfcinvf(float y) { return y > 0.0f && y < 2.0f ? (1.0f - y) * c2m::erfinv_part(-precise::log(y * (2.0f - y))) : y == 0.0f ? INFINITY : y == 2.0f ? -INFINITY : NAN; }
+inline float normcdfinvf(float p) { return -1.41421356f * erfcinvf(2.0f * p); }
+inline float normcdff(float x) {
+    const float a = x * -0.707106781f, e = fma(x, -0.707106781f, -a) + x * -1.21016175e-8f, r = 0.5f * erfcf(a);
+    return a > 1.0f ? fma(-2.0f * a * e, r, r) : r;       /* e: what is lost in x / sqrt(2), which matters far out */
+}
+inline float erfcxf(float x) {
+    if (x < 0.5f) { const float s = x * x; return precise::exp(s) * (1.0f + fma(x, x, -s)) * erfcf(x); }
+    if (x > 10.0f) { const float r = 1.0f / x, z = r * r; return isinf(x) ? 0.0f : 0.564189584f * r * fma(z, fma(z, fma(z, -1.875f, 0.75f), -0.5f), 1.0f); }
+    return c2m::erfcx_part(x);
+}
+inline float rhypotf(float x, float y) { return 1.0f / hypotf(x, y); }
+inline float norm3df(float a, float b, float c) { return c2m::norm4(a, b, c, 0.0f); }
+inline float norm4df(float a, float b, float c, float d) { return c2m::norm4(a, b, c, d); }
+inline float rnorm3df(float a, float b, float c) { return 1.0f / c2m::norm4(a, b, c, 0.0f); }
+inline float rnorm4df(float a, float b, float c, float d) { return 1.0f / c2m::norm4(a, b, c, d); }
+inline float remainderf(float x, float y) {
+    const float b = fabs(y);
+    if (isnan(x) || isnan(y) || isinf(x) || b == 0.0f) return NAN;
+    if (isinf(y)) return x;
+    float a = b < 0x1p126f ? fmodf(fabs(x), 2.0f * b) : fabs(x);
+    if (a > 0.5f * b) { a -= b; if (a >= 0.5f * b) a -= b; }
+    return signbit(x) ? -a : a;
+}
+inline float nextafterf(float x, float y) { return isnan(x) || isnan(y) ? NAN : x == y ? y : c2m::real<float>::step(x, y > x); }
+inline int ilogbf(float x) { return x == 0.0f || isnan(x) ? -2147483647 - 1 : isinf(x) ? 2147483647 : ilogb(x); }
+inline float logbf(float x) { return x == 0.0f ? -INFINITY : isfinite(x) ? (float)ilogb(x) : x * x; }
+inline long llrintf(float x) { return (long)rint(x); }
+inline long llroundf(float x) { return (long)round(x); }
+inline float scalblnf(float x, long n) { return ldexp(x, (int)clamp(n, -400l, 400l)); }
+inline float __fabsf(float x) { return fabs(x); }
+inline float tgamma(float x) { return tgammaf(x); }
+inline float lgamma(float x) { return lgammaf(x); }
 #undef C2M_F1
 #undef C2M_F2
 inline float erf(float x) { return erff(x); }

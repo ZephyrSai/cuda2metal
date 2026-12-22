@@ -120,16 +120,6 @@ inline unsigned __usad(unsigned a, unsigned b, unsigned c) { return c + (a > b ?
 inline unsigned __byte_perm(unsigned x, unsigned y, unsigned s) { const unsigned long long v = (unsigned long long)y << 32 | x; unsigned r = 0; for (int i = 0; i < 4; ++i) r |= (unsigned)(v >> ((s >> (4 * i) & 7) * 8) & 255) << (8 * i); return r; }
 inline unsigned __funnelshift_l(unsigned lo, unsigned hi, unsigned s) { s &= 31; return s ? hi << s | lo >> (32 - s) : hi; }
 inline unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned s) { s &= 31; return s ? lo >> s | hi << (32 - s) : lo; }
-inline int __float2int_rz(float x) { return (int)x; }
-inline int __float2int_rn(float x) { return (int)rintf(x); }
-inline int __float2int_rd(float x) { return (int)floorf(x); }
-inline int __float2int_ru(float x) { return (int)ceilf(x); }
-inline unsigned __float2uint_rz(float x) { return (unsigned)x; }
-inline unsigned __float2uint_rn(float x) { return (unsigned)rintf(x); }
-inline int __double2int_rz(double x) { return (int)x; }
-inline int __double2int_rn(double x) { return (int)rint(x); }
-inline int __double2int_rd(double x) { return (int)floor(x); }
-inline int __double2int_ru(double x) { return (int)ceil(x); }
 inline long long __double_as_longlong(double x) { long long r; memcpy(&r, &x, 8); return r; }
 inline double __longlong_as_double(long long x) { double r; memcpy(&r, &x, 8); return r; }
 inline int __double2hiint(double x) { return (int)(__double_as_longlong(x) >> 32); }
@@ -151,21 +141,17 @@ template <class T> void __stcs(T* p, T v) { *p = v; }
 #define __powf powf
 inline float __fdividef(float x, float y) { return x / y; }
 inline float __saturatef(float x) { return x > 0 ? x < 1 ? x : 1 : 0; }
-inline float __fadd_rn(float x, float y) { return x + y; }
-inline float __fsub_rn(float x, float y) { return x - y; }
-inline float __fmul_rn(float x, float y) { return x * y; }
-inline float __fdiv_rn(float x, float y) { return x / y; }
-inline float __fsqrt_rn(float x) { return sqrtf(x); }
 inline float __frsqrt_rn(float x) { return 1 / sqrtf(x); }
-inline float __frcp_rn(float x) { return 1 / x; }
-inline double __drcp_rn(double x) { return 1 / x; }
-inline float __fmaf_rn(float x, float y, float z) { return fmaf(x, y, z); }
 inline float rcbrtf(float x) { return 1 / cbrtf(x); }
 inline float exp10f(float x) { return __exp10f(x); }
 inline double exp10(double x) { return __exp10(x); }
 inline float sinpif(float x) { return __sinpif(x); }
 inline float cospif(float x) { return __cospif(x); }
 inline void sincospif(float x, float* s, float* c) { *s = __sinpif(x); *c = __cospif(x); }
+inline double sinpi(double x) { return __sinpi(x); }
+inline double cospi(double x) { return __cospi(x); }
+inline void sincospi(double x, double* s, double* c) { *s = __sinpi(x); *c = __cospi(x); }
+inline double rcbrt(double x) { return 1 / cbrt(x); }
 inline long long clock64() { return 0; }
 /* a kernel's printf would otherwise appear twice */
 #define printf(...) (c2m::cpu::running ? 0 : ::printf(__VA_ARGS__))

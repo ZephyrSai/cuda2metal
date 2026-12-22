@@ -453,6 +453,7 @@ template <class F> __host__ cudaError_t cudaFuncGetAttributes(struct cudaFuncAtt
 extern "C" __host__ cudaError_t cudaConfigureCall(dim3 grid, dim3 block, size_t shared = 0, cudaStream_t stream = 0);
 extern "C" __host__ unsigned __cudaPushCallConfiguration(dim3 grid, dim3 block, size_t shared = 0, cudaStream_t stream = 0);
 extern "C" __host__ cudaError_t cudaLaunchKernel(const void* f, dim3 grid, dim3 block, void** args, size_t shared, cudaStream_t stream);
+#include "c2m_intrinsics.h"
 #include "c2m_device_api.h"
 #else
 template <class T> inline cudaError_t cudaMemcpyToSymbol(T& symbol, const void* src, size_t n, size_t offset = 0, enum cudaMemcpyKind = cudaMemcpyHostToDevice) {
@@ -464,10 +465,54 @@ template <class T> inline cudaError_t cudaMemcpyFromSymbol(void* dst, const T& s
 template <class T> inline cudaError_t cudaGetSymbolAddress(void** p, const T& symbol) { *p = c2m::symbol_address(&symbol, sizeof(T)); return cudaSuccess; }
 template <class T> inline cudaError_t cudaGetSymbolSize(size_t* n, const T&) { *n = sizeof(T); return cudaSuccess; }
 template <class F> inline cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes* a, F*) { memset(a, 0, sizeof *a); a->maxThreadsPerBlock = 1024; return cudaSuccess; }
-/* a few device functions that shared __host__ __device__ code also calls on the CPU */
+/* device functions that shared __host__ __device__ code also calls on the CPU */
+#include "c2m_intrinsics.h"
 /* templates, so that a program's own version wins */
 template <class T> inline float rsqrtf(T x) { return 1.0f / sqrtf((float)x); }
 template <class T> inline T rsqrt(T x) { return T(1) / sqrt(x); }
+/* NVIDIA's additions to math.h, in double, for shared code and for the CPU half of `cuda2metal check` */
+namespace c2m {
+/* erfc(z) = q for q in (0, 1/2], or erf(z) = 1 - q near the middle: Halley's method from a rough start */
+inline double inverse_erfc(double q, double rest) {
+    if (!(q > 0)) return q == 0 ? INFINITY : NAN;
+    double z = q > 0.1 ? rest * 0.886 : sqrt(fmax(-log(q) - 0.5 * log(-3.2 * log(q)), 0.5));
+    for (int i = 0; i < 30; ++i) {
+        const double d = (q > 0.5 ? rest - erf(z) : erfc(z) - q) / (-1.12837916709551257390 * exp(-z * z)), next = z - d / (1 + z * d);
+        if (next == z || !(next == next)) break;
+        z = next;
+    }
+    return z;
+}
+}
+template <class T> inline double erfinv(T x) { const double a = fabs((double)x); return copysign(c2m::inverse_erfc(1 - a, a), (double)x); }
+template <class T> inline double erfcinv(T y) { const double v = (double)y; return v > 1 ? -c2m::inverse_erfc(2 - v, v - 1) : c2m::inverse_erfc(v, 1 - v); }
+template <class T> inline double erfcx(T x) {
+    const double v = (double)x, s = v * v;
+    if (v < 20) return exp(s) * (1 + fma(v, v, -s)) * erfc(v);      /* x*x in two parts, so that exp keeps its digits */
+    double sum = 0;
+    for (int n = 10; n > 0; --n) sum = (1 + sum) * -(2 * n - 1) / (2 * s);
+    return 0.56418958354775628695 / v * (1 + sum);
+}
+template <class T> inline double normcdf(T x) {
+    const double v = (double)x, a = v * -0.70710678118654752440, e = fma(v, -0.70710678118654752440, -a) + v * 4.8336466567264567e-17;
+    return 0.5 * (erfc(a) - (a > 1 ? 1.12837916709551257390 * exp(-a * a) * e : 0));
+}
+template <class T> inline double normcdfinv(T p) { return -1.41421356237309504880 * erfcinv(2 * (double)p); }
+template <class T> inline float erfinvf(T x) { return (float)erfinv((float)x); }
+template <class T> inline float erfcinvf(T x) { return (float)erfcinv((float)x); }
+template <class T> inline float erfcxf(T x) { return (float)erfcx((float)x); }
+template <class T> inline float normcdff(T x) { return (float)normcdf((float)x); }
+template <class T> inline float normcdfinvf(T x) { return (float)normcdfinv((float)x); }
+template <class T0, class T1> inline double rhypot(T0 x, T1 y) { return 1 / hypot((double)x, (double)y); }
+template <class T0, class T1, class T2> inline double norm3d(T0 a, T1 b, T2 c) { return hypot(hypot((double)a, (double)b), (double)c); }
+template <class T0, class T1, class T2, class T3> inline double norm4d(T0 a, T1 b, T2 c, T3 d) { return hypot(hypot((double)a, (double)b), hypot((double)c, (double)d)); }
+template <class T0, class T1, class T2> inline double rnorm3d(T0 a, T1 b, T2 c) { return 1 / norm3d(a, b, c); }
+template <class T0, class T1, class T2, class T3> inline double rnorm4d(T0 a, T1 b, T2 c, T3 d) { return 1 / norm4d(a, b, c, d); }
+template <class T0, class T1> inline float rhypotf(T0 x, T1 y) { return (float)rhypot(x, y); }
+template <class T0, class T1, class T2> inline float norm3df(T0 a, T1 b, T2 c) { return (float)norm3d(a, b, c); }
+template <class T0, class T1, class T2, class T3> inline float norm4df(T0 a, T1 b, T2 c, T3 d) { return (float)norm4d(a, b, c, d); }
+template <class T0, class T1, class T2> inline float rnorm3df(T0 a, T1 b, T2 c) { return (float)rnorm3d(a, b, c); }
+template <class T0, class T1, class T2, class T3> inline float rnorm4df(T0 a, T1 b, T2 c, T3 d) { return (float)rnorm4d(a, b, c, d); }
 template <class A, class B> constexpr typename std::common_type<A, B>::type min(A a, B b) { typedef typename std::common_type<A, B>::type T; return (T)b < (T)a ? (T)b : (T)a; }
 template <class A, class B> constexpr typename std::common_type<A, B>::type max(A a, B b) { typedef typename std::common_type<A, B>::type T; return (T)a < (T)b ? (T)b : (T)a; }
 template <class T> inline void sincosf(T x, float* s, float* c) { *s = sinf((float)x); *c = cosf((float)x); }
