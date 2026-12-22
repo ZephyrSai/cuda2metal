@@ -1,6 +1,7 @@
 /* Thrust for macOS, the part most programs use. Part of cuda2metal (MIT License).
- * Algorithms run on the CPU, on memory the GPU shares, after waiting for the GPU. The results are the same; a sort or
- * reduction of many millions of elements is slower than on a GPU. */
+ * Algorithms run after waiting for the GPU, on memory that it shares with the CPU. Sorts of numbers, and sums, minima, maxima and
+ * running ones of 4 and 8 byte numbers (but not double) run on the GPU if there are enough elements, see c2m_parallel.h;
+ * everything else runs on the CPU. */
 #pragma once
 #include <algorithm>
 #include <complex>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "../cuda_runtime.h"
+#include "../c2m_parallel.h"
 #define C2M_H __host__ inline
 #define C2M_BOTH __host__ __device__
 
@@ -161,22 +163,52 @@ template <class I, class F> C2M_H I for_each_n(I a, size_t n, F f) { return thru
 template <class I, class O, class F> C2M_H O transform(I a, I b, O o, F f) { detail::ready(); for (; a != b; ++a, ++o) *o = f(*a); return o; }
 template <class I, class J, class O, class F> C2M_H O transform(I a, I b, J c, O o, F f) { detail::ready(); for (; a != b; ++a, ++c, ++o) *o = f(*a, *c); return o; }
 template <class I, class S, class O, class F, class G> C2M_H O transform_if(I a, I b, S s, O o, F f, G g) { detail::ready(); for (; a != b; ++a, ++s, ++o) if (g(*s)) *o = f(*a); return o; }
-template <class I, class T, class F> C2M_H T reduce(I a, I b, T r, F f) { detail::ready(); for (; a != b; ++a) r = f(r, (T)*a); return r; }
+namespace detail {
+/* what the GPU can take: numbers in a row in memory, and an order or a sum that it knows */
+template <class I> struct in_a_row { static const bool ok = false; };
+template <class T> struct in_a_row<T*> { static const bool ok = true; __host__ static T* get(T* p) { return p; } };
+template <class T> struct in_a_row<device_ptr<T>> { static const bool ok = true; __host__ static T* get(device_ptr<T> p) { return p.get(); } };
+/* F: the order or sum; T: the elements. thrust::less<int> puts floats in another order than their own, so the types have to agree */
+template <class F, class T> struct known { static const int order = 0, sum = -1; };
+#define C2M_KNOWN(F, ORDER, SUM) template <class T> struct known<F<T>, T> { static const int order = ORDER, sum = SUM; }; template <class T> struct known<F<void>, T> { static const int order = ORDER, sum = SUM; };
+C2M_KNOWN(thrust::less, 1, -1) C2M_KNOWN(std::less, 1, -1) C2M_KNOWN(thrust::greater, -1, -1) C2M_KNOWN(std::greater, -1, -1)
+C2M_KNOWN(thrust::plus, 0, c2m::parallel::add) C2M_KNOWN(std::plus, 0, c2m::parallel::add) C2M_KNOWN(thrust::minimum, 0, c2m::parallel::least) C2M_KNOWN(thrust::maximum, 0, c2m::parallel::most)
+#undef C2M_KNOWN
+template <class I, class F> C2M_H bool gpu_sort(I a, I b, F) {
+    if constexpr (in_a_row<I>::ok && known<F, value_t<I>>::order != 0) return c2m::parallel::sort(in_a_row<I>::get(a), in_a_row<I>::get(a), b - a, known<F, value_t<I>>::order < 0);
+    else return false;
+}
+template <class K, class V, class F> C2M_H bool gpu_sort(K a, K b, V c, F) {
+    if constexpr (in_a_row<K>::ok && in_a_row<V>::ok && known<F, value_t<K>>::order != 0) return c2m::parallel::sort(in_a_row<K>::get(a), in_a_row<K>::get(a), in_a_row<V>::get(c), in_a_row<V>::get(c), b - a, known<F, value_t<K>>::order < 0);
+    else return false;
+}
+template <class I, class T, class F> C2M_H bool gpu_reduce(I a, I b, T* r, F) {
+    if constexpr (in_a_row<I>::ok && known<F, value_t<I>>::sum >= 0 && std::is_same<value_t<I>, T>::value) return c2m::parallel::reduce(in_a_row<I>::get(a), b - a, (c2m::parallel::op)known<F, value_t<I>>::sum, r);
+    else return false;
+}
+template <class I, class O, class T, class F> C2M_H bool gpu_scan(I a, I b, O o, const T* start, F) {      /* no start: inclusive */
+    if constexpr (in_a_row<I>::ok && in_a_row<O>::ok && known<F, value_t<I>>::sum >= 0 && std::is_same<value_t<I>, T>::value) {
+        if constexpr (std::is_same<value_t<O>, T>::value) return c2m::parallel::scan(in_a_row<I>::get(a), in_a_row<O>::get(o), b - a, (c2m::parallel::op)known<F, value_t<I>>::sum, start ? *start : c2m::parallel::nothing<T>((c2m::parallel::op)known<F, value_t<I>>::sum), !start);
+        else return false;
+    } else return false;
+}
+}
+template <class I, class T, class F> C2M_H T reduce(I a, I b, T r, F f) { detail::ready(); T all; if (detail::gpu_reduce(a, b, &all, f)) return f(r, all); for (; a != b; ++a) r = f(r, (T)*a); return r; }
 template <class I, class T> C2M_H T reduce(I a, I b, T r) { return thrust::reduce(a, b, r, thrust::plus<T>()); }
 template <class I> C2M_H detail::value_t<I> reduce(I a, I b) { return thrust::reduce(a, b, detail::value_t<I>(0)); }
 template <class I, class F, class T, class G> C2M_H T transform_reduce(I a, I b, F f, T r, G g) { detail::ready(); for (; a != b; ++a) r = g(r, f(*a)); return r; }
 template <class I, class J, class T> C2M_H T inner_product(I a, I b, J c, T r) { detail::ready(); for (; a != b; ++a, ++c) r = r + *a * *c; return r; }
 template <class I, class J, class T, class F, class G> C2M_H T inner_product(I a, I b, J c, T r, F f, G g) { detail::ready(); for (; a != b; ++a, ++c) r = f(r, g(*a, *c)); return r; }
-template <class I, class O, class F> C2M_H O inclusive_scan(I a, I b, O o, F f) { detail::ready(); if (a == b) return o; detail::value_t<I> r = *a; *o = r; for (++a, ++o; a != b; ++a, ++o) { r = f(r, (detail::value_t<I>)*a); *o = r; } return o; }
+template <class I, class O, class F> C2M_H O inclusive_scan(I a, I b, O o, F f) { detail::ready(); if (a == b) return o; if (detail::gpu_scan(a, b, o, (const detail::value_t<I>*)nullptr, f)) return o + (b - a); detail::value_t<I> r = *a; *o = r; for (++a, ++o; a != b; ++a, ++o) { r = f(r, (detail::value_t<I>)*a); *o = r; } return o; }
 template <class I, class O> C2M_H O inclusive_scan(I a, I b, O o) { return thrust::inclusive_scan(a, b, o, thrust::plus<detail::value_t<I>>()); }
-template <class I, class O, class T, class F> C2M_H O exclusive_scan(I a, I b, O o, T r, F f) { detail::ready(); for (; a != b; ++a, ++o) { const T v = *a; *o = r; r = f(r, v); } return o; }
+template <class I, class O, class T, class F> C2M_H O exclusive_scan(I a, I b, O o, T r, F f) { detail::ready(); if (detail::gpu_scan(a, b, o, (const T*)&r, f)) return o + (b - a); for (; a != b; ++a, ++o) { const T v = *a; *o = r; r = f(r, v); } return o; }
 template <class I, class O, class T> C2M_H O exclusive_scan(I a, I b, O o, T r) { return thrust::exclusive_scan(a, b, o, r, thrust::plus<T>()); }
 template <class I, class O> C2M_H O exclusive_scan(I a, I b, O o) { return thrust::exclusive_scan(a, b, o, detail::value_t<I>(0)); }
-template <class I, class F> C2M_H void sort(I a, I b, F f) { detail::ready(); std::vector<detail::value_t<I>> v(a, b); std::sort(v.begin(), v.end(), f); std::copy(v.begin(), v.end(), a); }
+template <class I, class F> C2M_H void sort(I a, I b, F f) { detail::ready(); if (detail::gpu_sort(a, b, f)) return; std::vector<detail::value_t<I>> v(a, b); std::sort(v.begin(), v.end(), f); std::copy(v.begin(), v.end(), a); }
 template <class I> C2M_H void sort(I a, I b) { thrust::sort(a, b, thrust::less<detail::value_t<I>>()); }
-template <class I, class F> C2M_H void stable_sort(I a, I b, F f) { detail::ready(); std::vector<detail::value_t<I>> v(a, b); std::stable_sort(v.begin(), v.end(), f); std::copy(v.begin(), v.end(), a); }
+template <class I, class F> C2M_H void stable_sort(I a, I b, F f) { detail::ready(); if (detail::gpu_sort(a, b, f)) return; std::vector<detail::value_t<I>> v(a, b); std::stable_sort(v.begin(), v.end(), f); std::copy(v.begin(), v.end(), a); }
 template <class I> C2M_H void stable_sort(I a, I b) { thrust::stable_sort(a, b, thrust::less<detail::value_t<I>>()); }
-template <class K, class V, class F> C2M_H void sort_by_key(K a, K b, V c, F f) { detail::ready(); const size_t n = b - a; std::vector<detail::value_t<K>> k(a, b); std::vector<detail::value_t<V>> v(c, c + n); std::vector<size_t> at(n); std::iota(at.begin(), at.end(), (size_t)0); std::stable_sort(at.begin(), at.end(), [&](size_t x, size_t y) { return f(k[x], k[y]); }); for (size_t i = 0; i < n; ++i) { a[i] = k[at[i]]; c[i] = v[at[i]]; } }
+template <class K, class V, class F> C2M_H void sort_by_key(K a, K b, V c, F f) { detail::ready(); if (detail::gpu_sort(a, b, c, f)) return; const size_t n = b - a; std::vector<detail::value_t<K>> k(a, b); std::vector<detail::value_t<V>> v(c, c + n); std::vector<size_t> at(n); std::iota(at.begin(), at.end(), (size_t)0); std::stable_sort(at.begin(), at.end(), [&](size_t x, size_t y) { return f(k[x], k[y]); }); for (size_t i = 0; i < n; ++i) { a[i] = k[at[i]]; c[i] = v[at[i]]; } }
 template <class K, class V> C2M_H void sort_by_key(K a, K b, V c) { thrust::sort_by_key(a, b, c, thrust::less<detail::value_t<K>>()); }
 template <class K, class V> C2M_H void stable_sort_by_key(K a, K b, V c) { thrust::sort_by_key(a, b, c); }
 template <class K, class V, class F> C2M_H void stable_sort_by_key(K a, K b, V c, F f) { thrust::sort_by_key(a, b, c, f); }

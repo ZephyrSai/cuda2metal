@@ -89,7 +89,14 @@ class Project:
                 if library:
                     break           # everything after the missing library header would be noise; _host_scan reports it
                 m = re.match(r"(.*?):(\d+):\d+: (?:fatal )?error: (.*)", e)
-                where = (os.path.realpath(m.group(1)), int(m.group(2))) if m else (f, 1)
+                where, inside = (os.path.realpath(m.group(1)), int(m.group(2))) if m else (f, 1), ""
+                if m and where[0] not in u.files:           # in a library's header: the notes say which line of the program called it
+                    calls = [re.match(r"(.*?):(\d+):\d+: note: .*(?:requested here|in instantiation|expanded from)", n) for n in u.notes.get(e, ())]
+                    calls = [(os.path.realpath(c.group(1)), int(c.group(2))) for c in calls if c]
+                    inside = " (%s:%d)" % (os.path.basename(where[0]), where[1])
+                    where = next((c for c in calls if c[0] in u.files), where)
+                    if where[0] not in u.files and said:
+                        continue                            # clang names the caller only once: this follows from the error before
                 name = re.search(r"undeclared identifier '(\w+)'", e)
                 name = name.group(1) if name else ""
                 if re.match(r"(tex|surf)[A-Z1-3]|__[a-z]|atomic[A-Z]", name):
@@ -99,7 +106,7 @@ class Project:
                     continue        # one error on a line tends to bring others with it
                 said.add(where)
                 if not re.match(r"cuda[A-Z]|cu[A-Z]|cublas|cufft|curand", name):      # _host_scan has these
-                    self.diags.add("C2M203", where, m.group(3) if m else e.split("\n")[0])
+                    self.diags.add("C2M203", where, m.group(3) + inside if m else e.split("\n")[0])
             text = u.metal_source()
             if any(re.search(r"\bcudaHostRegister\b", u.src(p).text) for p in u.files):
                 self._managed_pointers(u)
@@ -247,7 +254,9 @@ class Project:
         os.makedirs(os.path.join(out, "c2m"), exist_ok=True)
         os.makedirs(os.path.join(out, "metal"), exist_ok=True)
         rt = os.path.join(HERE, "runtime")
-        shutil.copytree(rt, os.path.join(out, "c2m"), dirs_exist_ok=True, ignore=lambda d, fs: [f for f in fs if f == "cuda2metal_double.h" and not self.uses_double])
+        shutil.copytree(rt, os.path.join(out, "c2m"), dirs_exist_ok=True, ignore=lambda d, fs: [f for f in fs if f == "cuda2metal_double.h" and not self.uses_double or f == "c2m_parallel.metal"])
+        if self.uses_parallel:
+            shutil.copy(os.path.join(rt, "c2m_parallel.metal"), os.path.join(out, "metal"))
         shutil.copytree(os.path.join(HERE, "check"), os.path.join(out, "c2m", "check"), dirs_exist_ok=True)
         for r, data in list(self.host.items()) + [(os.path.join("check", r), d) for r, d in self.checked.items()]:
             p = os.path.join(out, r)
@@ -261,6 +270,12 @@ class Project:
             f.write(self.makefile())
         self.write_report(out)
         return out
+
+    @property
+    def uses_parallel(self):
+        """does it call something that c2m_parallel.metal can do on the GPU?"""
+        thrust = os.path.join(HERE, "runtime", "thrust")
+        return any(p.startswith(thrust) for u in self.units for p in u.includes) or any(re.search(r"\bDevice(Reduce|Scan|RadixSort)\b", t) for t in self.texts.values())
 
     def extra_flags(self):
         out = []
@@ -311,7 +326,7 @@ $(APP)_check: $(SOURCES:%=check/%) c2m/check/c2m_check.cpp c2m/check/c2m_cpu.h c
 clean:
 \trm -f $(APP) $(APP)_check *.metallib *.air c2m_runtime.o
 .PHONY: all shaders check clean
-""".format(cflags=" ".join("-Icheck/" + f[2:] if f.startswith("-I") and not f.startswith("-I/") else f for f in self.extra_flags()), app=self.name, src=" ".join(src), metal=" ".join(sorted(self.metal)), std=self.standard, flags=" ".join(self.extra_flags()), mflags=" ".join(METAL_FLAGS),
+""".format(cflags=" ".join("-Icheck/" + f[2:] if f.startswith("-I") and not f.startswith("-I/") else f for f in self.extra_flags()), app=self.name, src=" ".join(src), metal=" ".join(sorted(self.metal) + ["c2m_parallel"] * self.uses_parallel), std=self.standard, flags=" ".join(self.extra_flags()), mflags=" ".join(METAL_FLAGS),
            dbl=" cuda2metal_double.h" if self.uses_double else "")
 
     def counts(self):

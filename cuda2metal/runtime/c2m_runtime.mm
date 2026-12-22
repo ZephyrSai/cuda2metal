@@ -336,19 +336,23 @@ NSString* read_source(NSString* path) {
     return out;
 }
 
-id<MTLLibrary> load_library(const std::string& name) {
-    Context* c = ctx();
-    auto hit = c->libraries.find(name);
-    if (hit != c->libraries.end()) return hit->second;
+/* the folders in which kernels are looked for */
+NSArray<NSString*>* library_folders() {
     NSMutableArray<NSString*>* dirs = [NSMutableArray array];
     if (const char* p = getenv("C2M_LIBRARY_PATH")) [dirs addObject:@(p)];
     char exe[4096]; uint32_t n = sizeof exe;
     if (_NSGetExecutablePath(exe, &n) == 0) [dirs addObject:[@(exe).stringByResolvingSymlinksInPath stringByDeletingLastPathComponent]];
     if (NSBundle.mainBundle.resourcePath) [dirs addObject:NSBundle.mainBundle.resourcePath];
     [dirs addObject:NSFileManager.defaultManager.currentDirectoryPath];
+    return dirs;
+}
+id<MTLLibrary> load_library(const std::string& name) {
+    Context* c = ctx();
+    auto hit = c->libraries.find(name);
+    if (hit != c->libraries.end()) return hit->second;
     id<MTLLibrary> lib = nil;
     NSError* e = nil;
-    for (NSString* d in dirs) {
+    for (NSString* d in library_folders()) {
         NSString* base = [d stringByAppendingPathComponent:@(name.c_str())];
         NSString *bin = [base stringByAppendingString:@".metallib"], *src = [base stringByAppendingString:@".metal"];
         if ([NSFileManager.defaultManager fileExistsAtPath:bin]) {
@@ -512,6 +516,14 @@ bool cpu_sees_everything() {
     return true;
 }
 void report_error(cudaError_t e) { LOCK; fail(e); }
+bool have_library(const char* name) {
+    LOCK;
+    if (ctx()->cpu_only || !ctx()->device) return false;
+    for (NSString* d in library_folders())
+        for (NSString* end in @[ @".metallib", @".metal" ])
+            if ([NSFileManager.defaultManager fileExistsAtPath:[[d stringByAppendingPathComponent:@(name)] stringByAppendingString:end]]) return true;
+    return false;
+}
 void* metal_buffer(const void* p, size_t* offset) {
     LOCK;
     Where w;

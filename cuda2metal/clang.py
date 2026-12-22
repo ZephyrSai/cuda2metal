@@ -48,6 +48,9 @@ _API = {
     "clang_getDiagnostic": (_P, [_P, _U]),
     "clang_getDiagnosticSeverity": (_I, [_P]),
     "clang_formatDiagnostic": (_String, [_P, _U]),
+    "clang_getChildDiagnostics": (_P, [_P]),
+    "clang_getNumDiagnosticsInSet": (_U, [_P]),
+    "clang_getDiagnosticInSet": (_P, [_P, _U]),
     "clang_visitChildren": (_U, [_Cursor, _VISIT, _P]),
     "clang_getCursorSpelling": (_String, [_Cursor]),
     "clang_getCursorKindSpelling": (_String, [_I]),
@@ -501,7 +504,9 @@ def parse(path, args, replaced=None):
     diags = []
     for i in range(L.clang_getNumDiagnostics(tu)):
         d = L.clang_getDiagnostic(tu, i)
-        diags.append((L.clang_getDiagnosticSeverity(d), _text(L.clang_formatDiagnostic(d, 3))))
+        notes = L.clang_getChildDiagnostics(d)
+        diags.append((L.clang_getDiagnosticSeverity(d), _text(L.clang_formatDiagnostic(d, 3)),
+                      [_text(L.clang_formatDiagnostic(L.clang_getDiagnosticInSet(notes, k), 3)) for k in range(L.clang_getNumDiagnosticsInSet(notes))]))
     includes = {}
 
     def inc(f, stack, n, _d):

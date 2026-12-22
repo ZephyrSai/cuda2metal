@@ -488,6 +488,16 @@ void go() {
     def test_a_source_error_names_its_line(self):
         self.assertEqual([(c, line) for c, line, _d in self.blocking("\n\n__global__ void k(int* a) {\n    a[0] = missing;\n}")], [("C2M203", 4)])
 
+    def test_an_error_inside_a_library_header_names_the_call(self):
+        found = self.blocking("""#include <thrust/device_vector.h>
+#include <thrust/sort.h>
+struct P { int a; };
+void f(thrust::device_vector<P>& v) {
+    thrust::sort(v.begin(), v.end());
+}""")
+        self.assertEqual([(c, line) for c, line, _d in found], [("C2M203", 5)])
+        self.assertRegex(found[0][2], r"invalid operands.*c2m_thrust\.h")
+
     def test_wide_tiles(self):
         found = self.blocking("""#include <cooperative_groups.h>
 namespace cg = cooperative_groups;

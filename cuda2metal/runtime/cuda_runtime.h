@@ -456,6 +456,8 @@ bool cpu_sees_everything();
 void report_error(cudaError_t e);
 /* the id<MTLBuffer> behind a CUDA pointer, as an unretained void*, for mixing in your own Metal code */
 void* metal_buffer(const void* pointer, size_t* offset);
+/* is name.metallib or name.metal where the kernels are looked for? */
+bool have_library(const char* name);
 
 }  // namespace c2m
 #endif

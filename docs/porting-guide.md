@@ -77,11 +77,26 @@ These headers are included and work without changes to your code:
 | cuBLAS (`cublas_v2.h`) | vector, matrix and batched routines in all four types, and mixed-precision `cublasGemmEx`, on Apple's Accelerate |
 | cuFFT (`cufft.h`) | any size, 1 to 3 dimensions, batches and strides, single and double |
 | cuRAND (`curand.h`, `curand_kernel.h`) | uniform and normal numbers on the host and in kernels. Not NVIDIA's sequences |
-| Thrust | vectors, the usual iterators, and about 50 algorithms: sorting, scans, reductions, copying, searching. Not the set operations (`set_union`...), `merge_by_key`, `tabulate` or `binary_search` |
-| CUB | in kernels `BlockReduce`, `WarpReduce` and `BlockScan`; from the host `DeviceReduce`, `DeviceScan`, `DeviceRadixSort`, `DeviceSelect`, `DeviceSegmentedReduce` |
+| Thrust | vectors, the usual iterators, and about 60 algorithms: sorting, scans, reductions, copying, searching, set operations. Not `merge_by_key` or `binary_search` |
+| CUB | in kernels `BlockReduce`, `WarpReduce` and `BlockScan`; from the host `DeviceReduce`, `DeviceScan`, `DeviceRadixSort`, `DeviceSelect`, `DevicePartition`, `DeviceSegmentedReduce`, `DeviceHistogram`, `DeviceRunLengthEncode`, `DeviceFor` |
 | cooperative groups | blocks, tiles up to 32, reductions and scans. No barrier across the grid |
 
-Everything called from the host runs on the CPU, after waiting for the GPU, on the same memory. That is right for correctness and often fast enough. If a profile says otherwise, or the library is not in the list, this is the nearest thing on a Mac:
+Library functions called from the host wait for the GPU and then work on the same memory. They run on the CPU, except these of Thrust and CUB, which go to the GPU if there is enough to do:
+
+| On the GPU | From | Which elements |
+|---|---|---|
+| `sort`, `stable_sort`, `sort_by_key`, `DeviceRadixSort`, up or down | 20,000 | whole numbers, `float` and `double` as keys, any plain type as values. With your own comparison function: CPU |
+| `reduce`, `inclusive_scan`, `exclusive_scan`, `DeviceReduce`, `DeviceScan` for sum, minimum and maximum | 500,000 | `int`, `long long`, their unsigned versions, `float`. `double`: CPU |
+
+Milliseconds on an M4 Pro, one CPU core against the GPU, best of a few runs:
+
+| Elements | sort `int` | sort pairs of `int` | sort `double` | sum `float` | running sum `float` |
+|---|---|---|---|---|---|
+| 64,000 | 2.4 / 0.5 | 3.1 / 0.6 | 2.8 / 1.0 | 0.04 / 0.15 | 0.03 / 0.20 |
+| 1,000,000 | 39 / 2.4 | 73 / 1.2 | 51 / 1.5 | 0.55 / 0.14 | 0.49 / 0.17 |
+| 16,000,000 | 762 / 8.5 | 3347 / 13 | 991 / 21 | 9.0 / 0.4 | 7.9 / 1.0 |
+
+`c2m::parallel::sort_from` and `sum_from` hold the two limits; set them to `~(size_t)0` to keep everything on the CPU. A sum of floats depends on the order of adding, so the last digits can differ between CPU and GPU, as they do between any two GPUs. If a profile says the rest is too slow, or the library is not in the list, this is the nearest thing on a Mac:
 
 | CUDA | Closest on Apple platforms |
 |---|---|

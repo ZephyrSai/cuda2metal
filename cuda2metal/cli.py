@@ -49,7 +49,7 @@ def summary(p, out=sys.stdout):
 def built(p, folder, target=None):
     """builds it, and says what stands in the way in terms of the CUDA source"""
     ok, log = build(folder, target)
-    if not ok and not p.blame(log):
+    if not ok and not p.blame(log) and not p.diags.blocking:
         print(log, file=sys.stderr)
     if p.diags.blocking:
         summary(p, sys.stderr)
@@ -63,7 +63,7 @@ def cmd_port(a):
     p.write(a.output)
     if a.build:
         ok, log = build(a.output)
-        if not ok and not p.blame(log):
+        if not ok and not p.blame(log) and not p.diags.blocking:
             print(log)
     else:
         ok = p.try_metal(a.output) or True
