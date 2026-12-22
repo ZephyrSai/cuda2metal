@@ -49,7 +49,7 @@ C2M_HH2(__hadd) C2M_HH2(__hsub) C2M_HH2(__hmul) C2M_HH2(__hdiv) C2M_HH1(__hneg) 
 __device__ __half2 __hmin2(__half2, __half2); __device__ __half2 __hmax2(__half2, __half2); __device__ __half __hmin(__half, __half); __device__ __half __hmax(__half, __half);
 __device__ __half hsqrt(__half); __device__ __half hexp(__half); __device__ __half hlog(__half); __device__ __half hsin(__half); __device__ __half hcos(__half); __device__ __half hrsqrt(__half); __device__ __half hrcp(__half); __device__ __half hfloor(__half); __device__ __half hceil(__half); __device__ __half habs(__half); __device__ __half htanh(__half);
 __host__ __device__ __half2 operator+(__half2, __half2); __host__ __device__ __half2 operator-(__half2, __half2); __host__ __device__ __half2 operator*(__half2, __half2); __host__ __device__ __half2 operator/(__half2, __half2);
-__host__ __device__ __half2 operator-(__half2); __host__ __device__ int __half2int_rn(__half); __host__ __device__ __half __int2half_rn(int); __host__ __device__ __half2& operator+=(__half2&, __half2); __host__ __device__ __half2& operator*=(__half2&, __half2); __host__ __device__ bool __hisnan(__half); __host__ __device__ int __hisinf(__half); __device__ __half hsqrt(__half);
+__host__ __device__ __half2 operator-(__half2); __host__ __device__ __half2& operator+=(__half2&, __half2); __host__ __device__ __half2& operator*=(__half2&, __half2); __host__ __device__ bool __hisnan(__half); __host__ __device__ int __hisinf(__half); __device__ __half hsqrt(__half);
 __device__ __half max(__half, __half); __device__ __half min(__half, __half); __device__ __half fma(__half, __half, __half); __device__ __half sqrt(__half); __device__ __half exp(__half); __device__ __half fabs(__half); __device__ __half tanh(__half);
 #else
 inline __half __ushort_as_half(unsigned short x) { __half h; h.__x = x; return h; }
@@ -69,8 +69,6 @@ C2M_PAIR(__hadd, +) C2M_PAIR(__hsub, -) C2M_PAIR(__hmul, *) C2M_PAIR(__hdiv, /)
 #undef C2M_PAIR
 inline __half __hfma(__half a, __half b, __half c) { return __half((double)(float)a * (double)(float)b + (double)(float)c); }     /* exact before the one rounding that matters */
 inline __half2 __hfma2(__half2 a, __half2 b, __half2 c) { return __halves2half2(__hfma(a.x, b.x, c.x), __hfma(a.y, b.y, c.y)); }
-inline __half __int2half_rn(int a) { return __half(a); }
-inline int __half2int_rn(__half a) { return (int)rintf((float)a); }
 inline __half __hneg(__half a) { return -a; }
 inline __half2 __hneg2(__half2 a) { return __halves2half2(-a.x, -a.y); }
 inline __half2 operator-(__half2 a) { return __hneg2(a); }
@@ -85,4 +83,7 @@ inline bool __hisnan(__half a) { return (float)a != (float)a; }
 inline int __hisinf(__half a) { return std::isinf((float)a); }
 #endif
 #undef C2M_H
+#include "c2m_half.h"
+C2M_HALF_BOTH(__half, __half2, __halves2half2)
+C2M_HALF_CASTS(__half, __half2, 2half)
 template <> struct c2mChannel<__half> { static const int bits = 16, n = 1; static const cudaChannelFormatKind kind = cudaChannelFormatKindFloat; };

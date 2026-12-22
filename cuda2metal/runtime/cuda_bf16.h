@@ -61,5 +61,9 @@ inline __nv_bfloat162 __hsub2(__nv_bfloat162 a, __nv_bfloat162 b) { return __hal
 inline __nv_bfloat162 __hmul2(__nv_bfloat162 a, __nv_bfloat162 b) { return __halves2bfloat162(a.x * b.x, a.y * b.y); }
 #endif
 #undef C2M_B
+#include "c2m_half.h"
+C2M_HALF_BF16(__nv_bfloat16, __nv_bfloat162, __halves2bfloat162)
+C2M_HALF_BOTH(__nv_bfloat16, __nv_bfloat162, __halves2bfloat162)
+C2M_HALF_CASTS(__nv_bfloat16, __bfloat162, 2bfloat16)
 typedef __nv_bfloat16 nv_bfloat16;
 typedef __nv_bfloat162 nv_bfloat162;

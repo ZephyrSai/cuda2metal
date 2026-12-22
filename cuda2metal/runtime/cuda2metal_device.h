@@ -664,9 +664,6 @@ inline half2 __hsub2(half2 a, half2 b) { return a - b; }
 inline half2 __hmul2(half2 a, half2 b) { return a * b; }
 inline half2 __hfma2(half2 a, half2 b, half2 c) { return fma(a, b, c); }
 inline half __hadd(half a, half b) { return a + b; }
-inline half __int2half_rn(int a) { return half(a); }
-inline int __half2int_rn(half a) { return int(rint(a)); }
-inline int __half2int_rz(half a) { return int(a); }
 inline half __hsub(half a, half b) { return a - b; }
 inline half __hdiv(half a, half b) { return a / b; }
 inline half2 __hdiv2(half2 a, half2 b) { return a / b; }
@@ -718,6 +715,12 @@ inline bfloat2 __hsub2(bfloat2 a, bfloat2 b) { return a - b; }
 inline bfloat2 __hmul2(bfloat2 a, bfloat2 b) { return a * b; }
 inline bfloat __hadd(bfloat a, bfloat b) { return a + b; }
 inline bfloat __hmul(bfloat a, bfloat b) { return a * b; }
+#include "c2m_half.h"
+C2M_HALF_BOTH(half, half2, half2)
+C2M_HALF_CASTS(half, __half2, 2half)
+C2M_HALF_BF16(bfloat, bfloat2, bfloat2)
+C2M_HALF_BOTH(bfloat, bfloat2, bfloat2)
+C2M_HALF_CASTS(bfloat, __bfloat162, 2bfloat16)
 
 /* ------------------------------------------------------------------ cuComplex.h, single precision */
 typedef float2 cuFloatComplex;
