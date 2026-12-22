@@ -56,13 +56,13 @@ def fold(expr):
 class MetalUnit(Unit):
     """adds printing to the analysis"""
 
-    def __init__(self, path, args, diags, stem):
+    def __init__(self, path, args, diags, stem, by_name=False):
         self.stem = stem
         self.rename_types = {}
         self.vec_ops = {}
         self._dropped = {}
         self.variables = set()
-        super().__init__(path, args, diags)
+        super().__init__(path, args, diags, by_name)
         for i in self.items:
             if i.kind == "type" and i.name in METAL_TYPES:
                 self.rename_types[i.name] = i.name + "_"

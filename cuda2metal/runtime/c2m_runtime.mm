@@ -1003,6 +1003,35 @@ bool c2m::captured(const launch& at, std::function<void(const launch&)> again) {
     if (!known_stream(at.stream)) return false;
     return record_step(at.stream, cudaGraphNodeTypeKernel, [=](cudaStream_t s) { launch here = at; here.stream = s; again(here); return cudaPeekAtLastError(); });
 }
+struct ModuleItem { const void* p; size_t size; };
+static std::map<std::string, std::map<std::string, ModuleItem>>& modules() { static auto* m = new std::map<std::string, std::map<std::string, ModuleItem>>; return *m; }
+void c2m::module_item::add(const char* module, const char* name, const void* p, size_t size) { LOCK; modules()[module][name] = {p, size}; }
+const void* c2m::module_item::find(const char* module, const char* name, size_t* size) {
+    LOCK;
+    *size = 0;
+    if (!module || !name) return nullptr;
+    auto& items = modules()[module];
+    auto it = items.find(name);
+    if (it != items.end()) { *size = it->second.size; return it->second.p; }
+    fprintf(stderr, "cuda2metal: module %s has no \"%s\". It has:", module, name);
+    for (auto& i : items) fprintf(stderr, " %s", i.first.c_str());
+    fputs("\n", stderr);
+    return nullptr;
+}
+const char* c2m::module(const char* file) {
+    LOCK;
+    std::string s = file ? file : "";
+    s = s.substr(s.find_last_of('/') + 1);
+    s = s.substr(0, s.find('.'));
+    for (char& c : s) if (!isalnum((unsigned char)c)) c = '_';
+    for (auto& m : modules()) {
+        const std::string& n = m.first;
+        if (n == s || (n.size() > s.size() && !s.empty() && n.compare(n.size() - s.size() - 1, std::string::npos, "_" + s) == 0)) return n.c_str();
+    }
+    fprintf(stderr, "cuda2metal: no kernels for module %s. Translate its .cu file together with the program; PTX and cubin files are not read\n", file ? file : "(null)");
+    return nullptr;
+}
+
 /* the launch, holding its own copy of the arguments; empty if f is no kernel */
 static Work kernel_work(const void* f, dim3 grid, dim3 block, size_t shared, void** args) {
     auto it = entries().find(f);
@@ -1078,6 +1107,7 @@ static cudaError_t set_elements(const cudaMemsetParams& p, cudaStream_t s) {
     }
     return e;
 }
+cudaError_t c2m::set_elements(void* p, unsigned value, unsigned size, size_t n, cudaStream_t s) { return ::set_elements({p, 0, value, size, n, 1}, s); }
 cudaError_t cudaGraphAddMemsetNode(cudaGraphNode_t* out, cudaGraph_t g, const cudaGraphNode_t* after, size_t n, const cudaMemsetParams* p) {
     LOCK;
     if (!p) return fail(cudaErrorInvalidValue);

@@ -1,6 +1,7 @@
 """A small binding to the libclang that ships with Xcode, so the translator needs no Python packages."""
 import ctypes as C
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -51,6 +52,7 @@ _API = {
     "clang_getCursorSpelling": (_String, [_Cursor]),
     "clang_getCursorKindSpelling": (_String, [_I]),
     "clang_getCursorUSR": (_String, [_Cursor]),
+    "clang_Cursor_getMangling": (_String, [_Cursor]),
     "clang_getCursorReferenced": (_Cursor, [_Cursor]),
     "clang_getCursorDefinition": (_Cursor, [_Cursor]),
     "clang_getCursorSemanticParent": (_Cursor, [_Cursor]),
@@ -287,6 +289,13 @@ class Cursor:
     @property
     def name(self):
         return _text(_lib.clang_getCursorSpelling(self.raw))
+
+    @property
+    def mangled(self):
+        """the name nvcc gives a kernel in PTX: plain for extern "C", _Z1kPi for k(int*)"""
+        name = _text(_lib.clang_Cursor_getMangling(self.raw))
+        name = name[1:] if name.startswith("_") else name           # macOS puts one more in front of everything
+        return re.sub(r"^_Z(\d+)__device_stub__", lambda m: "_Z%d" % (int(m.group(1)) - 15), name).replace("__device_stub__", "")
 
     @property
     def usr(self):
