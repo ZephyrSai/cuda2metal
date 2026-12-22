@@ -28,6 +28,7 @@ The kernel is written out as far as possible, but will not compile until this is
 | C2M201 | host library | The program calls a GPU library that does not exist on macOS. | See the library table in docs/porting-guide.md for the closest Apple framework. |
 | C2M202 | CUDA API not implemented | c2m_runtime.mm does not have this function. | Add it, or restructure the call. docs/api-coverage.md lists what exists. |
 | C2M203 | source did not parse | clang found errors, so the translation may be incomplete. | Fix the include paths (-I) and macros (-D) first. |
+| C2M204 | the translation does not compile | A compiler refused what was written, Metal's for a .metal file or clang for the host side: the source uses something that cuda2metal does not know. The line named here is the one in the CUDA source; the place in the generated file is in brackets. | Correct it in the generated file, or write that line of the CUDA source in a simpler way and translate again. Please report it with the line: https://github.com/ZephyrSai/cuda2metal/issues |
 
 ## Check these
 

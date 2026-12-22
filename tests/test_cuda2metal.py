@@ -35,6 +35,7 @@ def have_gpu():
 
 
 GPU = have_gpu()
+METAL = MAC and subprocess.run(["xcrun", "metal", "--version"], capture_output=True).returncode == 0
 
 
 def translate(code, args=()):
@@ -373,11 +374,70 @@ SAMPLES = {
 }
 
 
+NOT_COMPILED = """__device__ int helper(int a) {
+    return a + 1;
+}
+// a comment
+template <class T> __global__ void wide(T* a, int n) {
+    __shared__ T s[4];
+    if (n > 2) { s[0] = a[0]; }
+    long double product = (long double)a[1] * a[2];
+    a[3] = helper((int)(product / 64));
+}
+void go(long long* a) { wide<<<1, 1>>>(a, 3); }
+int main() { go(nullptr); }
+"""
+
+
+class CompileErrors(unittest.TestCase):
+    """what a compiler says about a generated file comes back as a message about the CUDA source"""
+
+    def test_metal_error_is_traced(self):
+        p, m, _ = translate(NOT_COMPILED)
+        line = next(i for i, t in enumerate(m.split("\n"), 1) if "product =" in t)
+        self.assertEqual(p.blame("metal/t.metal:%d:5: error: 'long double' is not supported in Metal\n    long double product\n    ^\n1 error generated.\n" % line), 1)
+        (code, (f, at), detail, _), = [d for d in p.diags.items if d[0] == "C2M204"]
+        self.assertEqual((os.path.basename(f), at - HEAD.count("\n")), ("t.cu", 8))
+        self.assertIn("'long double' is not supported in Metal (metal/t.metal:%d)" % line, detail)
+
+    def test_error_in_a_kit_header_is_traced_to_the_program(self):
+        p, m, _ = translate(NOT_COMPILED)
+        line = next(i for i, t in enumerate(m.split("\n"), 1) if "helper((int)" in t)
+        p.blame("c2m/cuda2metal_device.h:90:5: error: no viable conversion\nmetal/t.metal:%d:5: note: in instantiation of function template specialization 'f' requested here\n" % line)
+        self.assertEqual([d[1][1] - HEAD.count("\n") for d in p.diags.items if d[0] == "C2M204"], [9])
+
+    def test_host_and_link_errors(self):
+        p, _, h = translate(NOT_COMPILED)
+        line = next(i for i, t in enumerate(h.split("\n"), 1) if "go(nullptr)" in t)
+        self.assertEqual(p.blame("t.cpp:%d:14: error: no matching function for call to 'go'\nUndefined symbols for architecture arm64:\n  \"other(int)\", referenced from:\n      _main in t.o\nld: symbol(s) not found\n" % line), 2)
+        self.assertEqual([d[1][1] - HEAD.count("\n") for d in p.diags.items if d[0] == "C2M204"][0], 12)
+        self.assertIn("other(int)", p.diags.items[-1][2])
+
+    def test_a_line_that_is_explained_already_is_not_reported_twice(self):
+        p, m, _ = translate("__global__ void k(int* a) {\n    int* p = (int*)malloc(4);\n    a[0] = p[0];\n}")
+        line = next(i for i, t in enumerate(m.split("\n"), 1) if "malloc" in t)
+        self.assertEqual(p.blame("metal/t.metal:%d:20: error: use of undeclared identifier 'malloc'\n" % line), 1)
+        self.assertNotIn("C2M204", {d[0] for d in p.diags.items})
+
+    @unittest.skipUnless(METAL, "needs the Metal compiler")
+    def test_port_and_run_say_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            write(os.path.join(t, "t.cu"), HEAD + NOT_COMPILED)
+            at = "t.cu:%d  C2M204" % (HEAD.count("\n") + 8)
+            r = subprocess.run([sys.executable, "-m", "cuda2metal", "port", os.path.join(t, "t.cu"), "-o", os.path.join(t, "out")], capture_output=True, text=True, cwd=os.path.dirname(HERE))
+            self.assertIn(at, r.stdout + r.stderr)
+            with open(os.path.join(t, "out", "PORTING.md")) as f:
+                self.assertIn("C2M204", f.read())
+            r = subprocess.run([sys.executable, "-m", "cuda2metal", "check", "--cpu-only", os.path.join(t, "t.cu")], capture_output=True, text=True, cwd=os.path.dirname(HERE))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(at, r.stderr)
+
+
 class Messages(unittest.TestCase):
     """each message appears for the code it describes; codes that only mean trouble never appear for clean code"""
 
     def test_every_code_has_a_sample(self):
-        self.assertEqual(sorted(CODES), sorted(SAMPLES))
+        self.assertEqual(sorted(CODES), sorted(list(SAMPLES) + ["C2M204"]))         # that one is about a compiler's output: see CompileErrors
 
     def test_recursion_does_not_compile(self):
         """Metal's compiler accepts recursion and gets it wrong, so the file must refuse"""

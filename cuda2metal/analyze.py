@@ -180,6 +180,7 @@ class Unit:
         args = [a for a in args if a not in ("--strict-double", "--guard")]
         self.args = args
         self.expanded = {}                  # files with some macro uses written out
+        self.asides = []                    # `times<2>` in a brace list: which kernel that is can only be seen when it stands alone
         wanted = {}
         for _ in range(4):
             self._analyze(args)
@@ -193,8 +194,14 @@ class Unit:
         self.kernels = []
         if hasattr(self, "_project"):
             del self._project
-        tu, errors, self.includes, self.skipped = clang.parse(self.path, PARSE_ARGS + args, self.expanded)
+        text = self.src(self.path).text
+        self._end = len(text)
+        replaced = dict(self.expanded, **{self.path: "%s\n%s" % (text, "\n".join(self.asides))}) if self.asides else self.expanded
+        tu, errors, self.includes, self.skipped = clang.parse(self.path, PARSE_ARGS + args, replaced)
         self.tu = tu
+        if self.asides:
+            last = text.count("\n") + 1
+            errors = [(s, t) for s, t in errors if not (re.match(re.escape(self.path) + r":(\d+):", t) and int(re.match(re.escape(self.path) + r":(\d+):", t).group(1)) > last)]
         # Thrust's algorithms run on the host here and may call functions written for the device only
         self.errors = [t for s, t in errors if s >= 3 and "reference to __device__ " not in t]      # only this parse sees device code in functions the host uses too
         self.items, self.by_file = [], {}
@@ -202,7 +209,8 @@ class Unit:
         self._collect(tu, (), raw)
         self._build_items(raw)
         self._host_written()
-        self._find_kernels()
+        if self._find_kernels():
+            return self._analyze(args)
         self._solve()
 
     def _expand(self, wanted):
@@ -268,9 +276,13 @@ class Unit:
         if not hasattr(self, "_project"):
             self._project = {self.path}
             self._checked = {}
+            self.aside_cursors = []
         for c in cursor.kids:
             f = c.start[0]
             if not f:
+                continue
+            if f == self.path and c.start[1] >= self._end:
+                self.aside_cursors.append(c)
                 continue
             if f not in self._checked:
                 self._checked[f] = (not c.in_system_header and not f.startswith(HERE)) or f.startswith(KIT)
@@ -329,6 +341,10 @@ class Unit:
             if i.kind == "macro":
                 self.macros.setdefault(i.name, []).append(i)
 
+        self.kernel_decls = [c for i in self.items if i.kind == "func" for c in i.cursors if "attribute(global)" in c.attrs]
+        self.pointer_names = {c.name: c.type for i in self.items for d in i.cursors for c in ([d] if i.kind == "type" else d.walk() if i.kind == "func" else ())
+                              if c.kind in ("TypedefDecl", "TypeAliasDecl") and levels_of(c.type) and c.type.canonical.is_pointer}
+
     def item_at(self, loc):
         for i in self.by_file.get(loc[0], ()):
             if i.start <= loc[1] < i.end and i.kind != "macro":
@@ -375,9 +391,13 @@ class Unit:
         for i in self.items:
             if i.kind in ("type", "var"):
                 queue.extend(i.cursors)
+        queue += self.aside_cursors
+        hidden = []
         while queue:
             c = queue.pop()
             for x in c.walk():
+                if x.kind == "DeclRefExpr" and x.start[0] == self.path and x.start[1] < self._end and (x.referenced.null or x.referenced.kind == "OverloadedDeclRef"):
+                    hidden.append(x)
                 if x.kind == "LambdaExpr":
                     exprs[x.type.canonical.decl.usr] = (x, c)
                 if x.kind not in ("DeclRefExpr", "MemberRefExpr", "CallExpr", "OverloadedDeclRef"):
@@ -397,6 +417,17 @@ class Unit:
                         found[u] = d
                 elif not d.template.null or d.parent.kind != "TranslationUnit":
                     queue.append(d)
+        asides = []
+        for x in hidden:
+            if any("attribute(global)" in o.attrs for k in x.kids if k.kind == "OverloadedDeclRef" for o in k.candidates):
+                it, text = self.item_at(x.start[:2]), self.src(x.start[0]).text[x.start[1]:x.end[1]]
+                if it is not None and "<" in text:
+                    ns = [n for n in it.ns if n]
+                    asides.append("%sstatic auto* c2m_aside_%%d = &%s;%s" % ("".join("namespace %s { " % n for n in ns), text, " }" * len(ns)))
+        asides = [a % n for n, a in enumerate(dict.fromkeys(asides))]
+        if asides and not self.asides:
+            self.asides = asides
+            return True
         for u, c in found.items():
             self.kernels.append(c)
         self.kernels.sort(key=lambda c: (self.order(*c.start[:2]), c.usr))
@@ -833,6 +864,8 @@ class Flow:
             elif t.text in ("*", "&", "&&") and depth <= 0:
                 stars.append(t)
         m = len(stars) + (1 if array else 0)
+        if not m and levels:
+            return self.spell_out(file, start, stop, spaces_in(levels))
         if not m or not levels or any(t.text in ("__shared__", "__constant__") for t in src.between(start, stop)):
             return False
         levels = spaces_in(levels)
@@ -856,6 +889,25 @@ class Flow:
             if m - 2 - i >= 0:
                 self.edit(file, t.end, t.end, ">" if wrap[i] else " %s " % lv[m - 2 - i])
         return True
+
+    def spell_out(self, file, start, stop, spaces):
+        """`typedef float* row;  row p = shared;`: the name stands for a pointer to device memory, so for other memory the type itself is written"""
+        if not spaces or all(s in (None, "device") for s in spaces):
+            return False
+        toks = self.unit.src(file).between(start, stop)
+        for i, t in enumerate(toks):
+            alias = self.unit.pointer_names.get(t.text) if t.kind == "ident" else None
+            if alias is None or len(spaces) != levels_of(alias):
+                continue
+            fixed = False
+            for c in toks[:i] + toks[i + 1:]:
+                if c.text == "const":                       # it is the pointer that is const, not what it points to
+                    after = self.unit.src(file).next(c.end)
+                    self.edit(file, c.start, after.start if after else c.end, "")
+                    fixed = True
+            self.edit(file, t.start, t.end, self.unit.type_text(alias, [s or "device" for s in spaces]) + (" const" if fixed else ""))
+            return True
+        return False
 
     def header_params(self, cursor):
         f = cursor.start[0]
@@ -954,6 +1006,19 @@ class Flow:
         if fn:
             return fn(e)
         return self._children(e)
+
+    def _TypedefDecl(self, e):
+        """a name for a pointer type, inside a function: it stands for device memory, see spell_out"""
+        f, s = e.start[:2]
+        if levels_of(e.type) and e.type.canonical.is_pointer and self.unit.is_project(f):
+            src = self.unit.src(f)
+            if e.kind == "TypedefDecl":
+                self.place(f, src.next(src.next(s).end).start, e.location[1], [None] * 4)
+            else:
+                self.place(f, src.next(src.next(s, "=").end).start, e.end[1], [None] * 4)
+        return (None, [])
+
+    _TypeAliasDecl = _TypedefDecl
 
     def _children(self, e):
         out = (None, [])
@@ -1134,6 +1199,12 @@ class Flow:
                 base_end = t.start
                 break
         base = src.text[start:base_end].strip()
+        alias = next((self.unit.pointer_names[t.text] for t in src.between(start, base_end) if t.text in self.unit.pointer_names), None)
+        if alias is not None and any(s not in (None, "device") for _v, lv in lines for s in spaces_in(lv)) and not any(stars(v, base_end if i == 0 else commas[i - 1].end) for i, (v, _lv) in enumerate(lines)):
+            fixed = " const" if any(t.text == "const" for t in src.between(start, base_end)) else ""        # `row p = mine, q = shared;`
+            for (v, lv), (a, b, lead) in zip(lines, [(start, first_name, "")] + [(t.start, w.location[1], "; ") for t, w in zip(commas, vs[1:])]):
+                self.edit(f, a, b, lead + self.unit.type_text(alias, [s or "device" for s in spaces_in(lv)]) + fixed + " ")
+            return
         want = []
         for i, (v, lv) in enumerate(lines):
             n = len(stars(v, base_end if i == 0 else commas[i - 1].end))

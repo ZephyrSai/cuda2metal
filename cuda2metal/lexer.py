@@ -91,6 +91,17 @@ class Source:
             i += 1
         return len(self.text)
 
+    def arguments(self, offset):
+        """the texts between the commas of the brackets that open at `offset`"""
+        end = self.match(offset) - 1
+        out, depth, at = [], 0, offset + 1
+        for t in self.between(offset + 1, end):
+            depth += (t.text in "([{") - (t.text in ")]}")
+            if t.text == "," and not depth:
+                out.append(self.text[at:t.start])
+                at = t.end
+        return out + [self.text[at:end]]
+
     @property
     def conditionals(self):
         """#if, #else, #endif lines"""
