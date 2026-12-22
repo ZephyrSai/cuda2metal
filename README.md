@@ -9,7 +9,7 @@ Port CUDA projects to Metal. You give it `.cu` files; it gives you Metal shaders
 - **Nothing to install** beyond Apple's command line tools: no CUDA toolkit, no NVIDIA GPU, no Python packages.
 - **The output is yours.** It does not depend on this tool. Comments, names and formatting survive.
 - **It checks the port.** `cuda2metal check` runs your kernels twice, the original source on the CPU and the Metal version on the GPU, and shows the first value that differs. You do not need an NVIDIA card.
-- **It says what it could not do.** Code with no faithful Metal equivalent gets a message with the line, the reason and a fix, instead of a guess.
+- **It says what it could not do.** Code with no faithful Metal equivalent gets a message with the line, the reason and a fix, instead of a guess. If a compiler rejects the result, you get the line of your CUDA source, not of a generated file.
 - **Pointers work as in CUDA.** Memory has one address for CPU and GPU, so linked structures and pointers inside structs just work.
 
 ## Try it
@@ -119,7 +119,7 @@ void normalize_rows(const c2m::launch& launch, float* m, int width) {
 normalize_rows(c2m::launch(rows, 256), m, 256);
 ```
 
-The hard part is `threadgroup` in `total`. CUDA pointers do not say what memory they point to; Metal's must. cuda2metal follows every pointer from the kernels through variables, structs, calls and returns, and writes the answer into the types. If `total` were also called on GPU memory, you would get a second overload.
+The hard part is `threadgroup` in `total`. CUDA pointers do not say what memory they point to; Metal's must. cuda2metal follows every pointer from the kernels through variables, structs, calls and returns, and writes the answer into the types. If `total` were also called on GPU memory, you would get a second overload, and structs that hold pointers get a second version in the same way.
 
 The folder contains:
 
@@ -153,9 +153,9 @@ Building is not the same as giving right answers, and I have **not** run those 3
 ## What to expect
 
 - **`double` works but is slow.** Apple GPUs have none, so it is done with integers: about 60 times the cost of `float` for adding and multiplying, 11 for dividing.
-- **32 KB of shared memory per block**, and no recursion, function pointers, goto, virtual functions, atomics on `double`, or barriers across the whole grid. The messages tell you when you hit one of these.
+- **32 KB of shared memory per block**, and no recursion, goto, virtual functions, 64-bit compare-and-swap, atomics on `double`, or barriers across the whole grid. The messages tell you when you hit one of these.
 - **Very small floats become zero.** Apple GPUs flush subnormal numbers (below about 10⁻³⁸); NVIDIA GPUs keep them.
-- **Common library calls run on the CPU.** cuBLAS (through Apple's Accelerate), cuFFT, cuRAND, and the much-used parts of Thrust and CUB are included. They share memory with the GPU, so nothing is copied, but a huge sort or transform will be slower than on a GPU. cuRAND gives different numbers than NVIDIA's. [The guide](docs/porting-guide.md#libraries) covers the rest.
+- **Most library calls run on the CPU.** cuBLAS (through Apple's Accelerate), cuFFT, cuRAND, and the much-used parts of Thrust and CUB are included. They share memory with the GPU, so nothing is copied. Sorts of 20,000 numbers or more, and sums and running sums of 500,000 or more, go to the GPU: 16 million integers sort in 8 ms on an M4 Pro, against 760 ms on one CPU core. A huge matrix product or Fourier transform will be slower than on a GPU. cuRAND gives different numbers than NVIDIA's. [The guide](docs/porting-guide.md#libraries) covers the rest.
 
 ## Is this the right tool?
 

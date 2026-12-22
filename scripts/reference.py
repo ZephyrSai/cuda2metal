@@ -42,12 +42,13 @@ def api():
     d = sorted(set(re.findall(r"\binline (?:f64|void|int|long|bool|f64x2) (\w+)\(", dbl)) - set(re.findall(r"\b(N|top|shr|pack|open|nan|add|mul|div|root|fused|less|equal|poly|exp_part|quarter|sin_part|cos_part|log_parts|s32|s64|take|from_float)\b", dbl)))
     out += ["## Double precision (`cuda2metal_double.h`)", "", "All operators, conversions and comparisons, and: " + ", ".join("`%s`" % x for x in d), "",
             "## Language", "",
-            "Templates (functions, classes, kernels, explicit specializations, `if constexpr`), overloads, methods and constructors, lambdas inside kernels, unions, enums, namespaces, references, pointers to pointers, linked structures, simple base classes, cooperative groups up to one block, any number of arguments, `__shared__` anywhere including `extern __shared__ T x[]`, `__constant__` and `__device__` variables, struct arguments, `printf`, 1D to 3D blocks and grids.", "",
+            "Templates (functions, classes, kernels, explicit specializations, `if constexpr`), overloads, methods and constructors, lambdas inside kernels and handed to them, functions and kernels as values, unions, enums, namespaces, references, pointers to pointers, linked structures, structs over any kind of memory, simple base classes, cooperative groups up to one block, `cuda::atomic`, much of `cuda::std`, any number of arguments, `__shared__` anywhere including `extern __shared__ T x[]`, `__constant__` and `__device__` variables, struct arguments, `printf`, 1D to 3D blocks and grids.", "",
             "## Not covered", "",
             "Each of these is reported with a code (see [messages.md](messages.md)), not translated into something that might be wrong:", "",
-            "- recursion, function pointers, virtual functions, `goto`, inline PTX, `new`/`malloc` in kernels, function-scope `static`",
+            "- recursion, pointers to functions that take pointers, virtual functions, `goto`, inline PTX, `new`/`malloc` in kernels, function-scope `static`",
             "- 64-bit atomics other than add, subtract, min and max, or any whose result is used; atomics on `double` and on 16-bit values",
-            "- barriers across the whole grid, graphs, launches from kernels, IPC, multiple GPUs, memory pools",
+            "- 128-bit multiplication and division, tiles wider than 32 threads",
+            "- barriers across the whole grid, launches from kernels, IPC, multiple GPUs",
             "- surfaces, layered and cube textures, mipmaps, texture references",
             "- host libraries: see the table in [porting-guide.md](porting-guide.md#libraries)", ""]
     return "\n".join(out)

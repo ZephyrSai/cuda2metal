@@ -203,9 +203,10 @@ class Unit:
         self.tu = tu
         if self.asides:
             last = text.count("\n") + 1
-            errors = [(s, t) for s, t in errors if not (re.match(re.escape(self.path) + r":(\d+):", t) and int(re.match(re.escape(self.path) + r":(\d+):", t).group(1)) > last)]
+            errors = [(s, t, n) for s, t, n in errors if not (re.match(re.escape(self.path) + r":(\d+):", t) and int(re.match(re.escape(self.path) + r":(\d+):", t).group(1)) > last)]
         # Thrust's algorithms run on the host here and may call functions written for the device only
-        self.errors = [t for s, t in errors if s >= 3 and "reference to __device__ " not in t]      # only this parse sees device code in functions the host uses too
+        self.notes = {t: n for _s, t, n in errors}          # what clang adds to an error: who used the template it is in
+        self.errors = [t for s, t, _n in errors if s >= 3 and "reference to __device__ " not in t]      # only this parse sees device code in functions the host uses too
         self.items, self.by_file = [], {}
         raw = []
         self._collect(tu, (), raw)

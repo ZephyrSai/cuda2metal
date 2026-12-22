@@ -1,12 +1,14 @@
 /* cub/cub.cuh for macOS. Part of cuda2metal (MIT License).
  * In kernels: BlockReduce, WarpReduce and BlockScan (the Metal side is in cuda2metal_device.h).
- * From the host: DeviceReduce, DeviceScan, DeviceRadixSort, DeviceSelect and DeviceSegmentedReduce, on the CPU. */
+ * From the host: DeviceRadixSort, sums, minima and maxima of DeviceReduce and the sums of DeviceScan run on the GPU if there
+ * are enough elements (see c2m_parallel.h); the rest runs on the CPU, on the memory it shares with the GPU. */
 #pragma once
 #include <algorithm>
 #include <limits>
 #include <numeric>
 #include <vector>
 #include "../cuda_runtime.h"
+#include "../c2m_parallel.h"
 
 namespace cub {
 enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING, BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY, BLOCK_REDUCE_WARP_REDUCTIONS };
@@ -90,11 +92,22 @@ template <class T> struct Traits { static const bool PRIMITIVE = std::is_arithme
 #define C2M_CUB(BODY) { if (!temp) { bytes = 1; return cudaSuccess; } if (cudaError_t e = cudaDeviceSynchronize()) return e; BODY return cudaSuccess; }
 #define C2M_CUB_ARGS void *temp, size_t &bytes
 template <class T> __host__ typename std::remove_cv<typename std::remove_reference<decltype(*std::declval<T>())>::type>::type value_of(T);
+namespace gpu {
+template <class A, class T, class = typename std::enable_if<std::is_same<typename std::remove_cv<A>::type, T>::value>::type> __host__ inline bool fold(int, A* in, T* out, size_t n, c2m::parallel::op o) { return c2m::parallel::reduce((const T*)in, n, o, out); }
+template <class I, class O> __host__ inline bool fold(long, I, O, size_t, c2m::parallel::op) { return false; }
+template <class A, class T, class = typename std::enable_if<std::is_same<typename std::remove_cv<A>::type, T>::value>::type> __host__ inline bool scan(int, A* in, T* out, size_t n, bool inclusive) { return c2m::parallel::scan((const T*)in, out, n, c2m::parallel::add, T(0), inclusive); }
+template <class I, class O> __host__ inline bool scan(long, I, O, size_t, bool) { return false; }
+/* does a sort by bits [from, to) put a before b? */
+template <class K> __host__ inline bool before(const K& a, const K& b, int from, int to) {
+    if constexpr (std::is_arithmetic<K>::value) if (from || to != (int)sizeof(K) * 8) return c2m::parallel::bits_of(a, from, to) < c2m::parallel::bits_of(b, from, to);
+    return a < b;
+}
+}
 struct DeviceReduce {
     template <class I, class O, class Op, class T> __host__ static cudaError_t Reduce(C2M_CUB_ARGS, I in, O out, int n, Op op, T start, cudaStream_t = 0) C2M_CUB(T r = start; for (int i = 0; i < n; ++i) r = op(r, (T)in[i]); *out = r;)
-    template <class I, class O> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(out))(); for (int i = 0; i < n; ++i) r = r + in[i]; *out = r;)
-    template <class I, class O> __host__ static cudaError_t Min(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::max(); for (int i = 0; i < n; ++i) if (in[i] < r) r = in[i]; *out = r;)
-    template <class I, class O> __host__ static cudaError_t Max(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::lowest(); for (int i = 0; i < n; ++i) if (r < in[i]) r = in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(if (gpu::fold(0, in, out, n, c2m::parallel::add)) return cudaSuccess; auto r = decltype(value_of(out))(); for (int i = 0; i < n; ++i) r = r + in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t Min(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(if (gpu::fold(0, in, out, n, c2m::parallel::least)) return cudaSuccess; auto r = std::numeric_limits<decltype(value_of(out))>::max(); for (int i = 0; i < n; ++i) if (in[i] < r) r = in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t Max(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(if (gpu::fold(0, in, out, n, c2m::parallel::most)) return cudaSuccess; auto r = std::numeric_limits<decltype(value_of(out))>::lowest(); for (int i = 0; i < n; ++i) if (r < in[i]) r = in[i]; *out = r;)
     template <class I, class O> __host__ static cudaError_t ArgMax(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(int at = 0; for (int i = 1; i < n; ++i) if (in[at] < in[i]) at = i; out->key = at; out->value = in[at];)
     template <class I, class O> __host__ static cudaError_t ArgMin(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(int at = 0; for (int i = 1; i < n; ++i) if (in[i] < in[at]) at = i; out->key = at; out->value = in[at];)
     template <class K, class U, class I, class O, class N, class Op> __host__ static cudaError_t ReduceByKey(C2M_CUB_ARGS, K keys, U unique, I in, O out, N* count, Op op, int n, cudaStream_t = 0)
@@ -103,8 +116,8 @@ struct DeviceReduce {
 struct DeviceScan {
     template <class I, class O, class Op, class T> __host__ static cudaError_t ExclusiveScan(C2M_CUB_ARGS, I in, O out, Op op, T start, int n, cudaStream_t = 0) C2M_CUB(T r = start; for (int i = 0; i < n; ++i) { const T v = in[i]; out[i] = r; r = op(r, v); })
     template <class I, class O, class Op> __host__ static cudaError_t InclusiveScan(C2M_CUB_ARGS, I in, O out, Op op, int n, cudaStream_t = 0) C2M_CUB(auto r = value_type(in[0]); for (int i = 0; i < n; ++i) { if (i) r = op(r, value_type(in[i])); out[i] = r; })
-    template <class I, class O> __host__ static cudaError_t ExclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { const auto v = in[i]; out[i] = r; r = r + v; })
-    template <class I, class O> __host__ static cudaError_t InclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { r = r + in[i]; out[i] = r; })
+    template <class I, class O> __host__ static cudaError_t ExclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(if (gpu::scan(0, in, out, n, false)) return cudaSuccess; auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { const auto v = in[i]; out[i] = r; r = r + v; })
+    template <class I, class O> __host__ static cudaError_t InclusiveSum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(if (gpu::scan(0, in, out, n, true)) return cudaSuccess; auto r = decltype(value_of(in))(); for (int i = 0; i < n; ++i) { r = r + in[i]; out[i] = r; })
 private:
     template <class T> __host__ static T value_type(const T& v) { return v; }
 };
@@ -113,10 +126,10 @@ struct DeviceRadixSort {
     template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, DoubleBuffer<K>& k, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortKeysDescending(temp, bytes, k.Current(), k.Alternate(), n, from, to, s); if (temp) k.selector ^= 1; return e; }
     template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, DoubleBuffer<K>& k, DoubleBuffer<V>& v, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortPairs(temp, bytes, k.Current(), k.Alternate(), v.Current(), v.Alternate(), n, from, to, s); if (temp) k.selector ^= 1, v.selector ^= 1; return e; }
     template <class K, class V> __host__ static cudaError_t SortPairsDescending(C2M_CUB_ARGS, DoubleBuffer<K>& k, DoubleBuffer<V>& v, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortPairsDescending(temp, bytes, k.Current(), k.Alternate(), v.Current(), v.Alternate(), n, from, to, s); if (temp) k.selector ^= 1, v.selector ^= 1; return e; }
-    template <class K> __host__ static cudaError_t SortKeys(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n);)
-    template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n, std::greater<K>());)
-    template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(pairs(ki, ko, vi, vo, n, [=](int a, int b) { return ki[a] < ki[b]; });)
-    template <class K, class V> __host__ static cudaError_t SortPairsDescending(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(pairs(ki, ko, vi, vo, n, [=](int a, int b) { return ki[b] < ki[a]; });)
+    template <class K> __host__ static cudaError_t SortKeys(C2M_CUB_ARGS, const K* in, K* out, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(if (c2m::parallel::sort(in, out, n, false, from, to)) return cudaSuccess; std::copy(in, in + n, out); std::stable_sort(out, out + n, [=](const K& a, const K& b) { return gpu::before(a, b, from, to); });)
+    template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, const K* in, K* out, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(if (c2m::parallel::sort(in, out, n, true, from, to)) return cudaSuccess; std::copy(in, in + n, out); std::stable_sort(out, out + n, [=](const K& a, const K& b) { return gpu::before(b, a, from, to); });)
+    template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(if (c2m::parallel::sort(ki, ko, vi, vo, n, false, from, to)) return cudaSuccess; pairs(ki, ko, vi, vo, n, [=](int a, int b) { return gpu::before(ki[a], ki[b], from, to); });)
+    template <class K, class V> __host__ static cudaError_t SortPairsDescending(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(if (c2m::parallel::sort(ki, ko, vi, vo, n, true, from, to)) return cudaSuccess; pairs(ki, ko, vi, vo, n, [=](int a, int b) { return gpu::before(ki[b], ki[a], from, to); });)
 private:
     template <class K, class V, class F> __host__ static void pairs(const K* ki, K* ko, const V* vi, V* vo, int n, F less) {
         std::vector<int> at(n); std::iota(at.begin(), at.end(), 0); std::stable_sort(at.begin(), at.end(), less);
