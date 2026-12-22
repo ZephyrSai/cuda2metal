@@ -19,9 +19,6 @@
 #include "cuda_runtime.h"
 #undef printf
 #undef threadIdx
-#undef blockIdx
-#undef blockDim
-#undef gridDim
 
 /* ------------------------------------------------------------------ fibers (arm64): save what a call must preserve, swap stacks */
 extern "C" void c2m_switch(void** save, void* load);
@@ -58,10 +55,10 @@ _c2m_switch:
     ret
 )");
 
+thread_local uint3 blockIdx;
+thread_local dim3 blockDim, gridDim;
 namespace c2m { namespace cpu {
 thread_local Fiber* me;
-thread_local uint3 block;
-thread_local dim3 block_dim, grid_dim;
 thread_local char* shared_memory;
 thread_local bool running;
 }}
@@ -97,7 +94,7 @@ bool run_block(Worker& w, int n) {
         Fiber& f = w.fibers[i];
         f.state = kReady;
         f.lane = i & 31;
-        f.thread = make_uint3(i % block_dim.x, i / block_dim.x % block_dim.y, i / (block_dim.x * block_dim.y));
+        f.thread = make_uint3(i % blockDim.x, i / blockDim.x % blockDim.y, i / (blockDim.x * blockDim.y));
         void** frame = (void**)(w.stacks + (i + 1) * kStack - 160 - 64);
         memset(frame, 0, 160);
         frame[11] = (void*)begin;                       /* x30: where the first switch returns to */
@@ -157,12 +154,12 @@ Outcome run(const c2m::launch& at, const std::function<void()>& body, double sec
         std::vector<char> shared(at.shared + 64);
         worker = &w;
         shared_memory = (char*)(((uintptr_t)shared.data() + 63) & ~(uintptr_t)63);
-        block_dim = at.block;
-        grid_dim = at.grid;
+        blockDim = at.block;
+        gridDim = at.grid;
         running = true;
         if (sigsetjmp(w.escape, 1) == 0) {
             for (long b; outcome == kFine && (b = next++) < blocks;) {
-                block = make_uint3(b % at.grid.x, b / at.grid.x % at.grid.y, b / ((long)at.grid.x * at.grid.y));
+                blockIdx = make_uint3(b % at.grid.x, b / at.grid.x % at.grid.y, b / ((long)at.grid.x * at.grid.y));
                 w.in_block = true;
                 const bool ok = run_block(w, n);
                 w.in_block = false;

@@ -368,7 +368,7 @@ SAMPLES = {
     "C2M118": "__device__ int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } __global__ void k(int* a) { a[0] = fib(a[0]); }",
     "C2M119": "__device__ int f(int x) { return x; } __device__ int g(int x) { return -x; } __global__ void k(int* a) { int (*p)(int) = a[0] ? f : g; a[1] = p(2); }",
     "C2M201": "#include <cusparse.h>\n__global__ void k(int* a) { a[0] = 1; }",
-    "C2M202": "__global__ void k(int* a) { a[0] = 1; } void f() { cudaGraphLaunch(0, 0); }",
+    "C2M202": "__global__ void k(int* a) { a[0] = 1; } void f() { cudaImportExternalMemory(0, 0); }",
     "C2M203": "__global__ void k(int* a) { a[0] = undeclared; }",
 }
 

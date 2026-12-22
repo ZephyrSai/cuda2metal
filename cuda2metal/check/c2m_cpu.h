@@ -21,8 +21,6 @@ struct Fiber {
     int vote, votes;
 };
 extern thread_local Fiber* me;
-extern thread_local uint3 block;
-extern thread_local dim3 block_dim, grid_dim;
 extern thread_local char* shared_memory;
 extern thread_local bool running;
 void barrier(int vote);
@@ -34,9 +32,8 @@ template <class T> T from_lane(const slot* all, int l) { T v; memcpy(&v, all[l].
 inline unsigned site(const char* file, int line) { unsigned h = 0; while (*file) h = h * 31 + (unsigned char)*file++; return (unsigned)line << 10 | (h & 1023); }
 }}
 #define threadIdx (c2m::cpu::me->thread)
-#define blockIdx (c2m::cpu::block)
-#define blockDim (c2m::cpu::block_dim)
-#define gridDim (c2m::cpu::grid_dim)
+extern thread_local uint3 blockIdx;                     /* no macros: cudaKernelNodeParams has members with these names */
+extern thread_local dim3 blockDim, gridDim;
 #define warpSize 32
 #define C2M_SITE const char *f_ = __builtin_FILE(), int l_ = __builtin_LINE()
 #define C2M_HERE c2m::cpu::site(f_, l_)
