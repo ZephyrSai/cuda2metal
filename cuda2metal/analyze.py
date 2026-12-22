@@ -1656,7 +1656,7 @@ class Flow:
         if implicit or d.null or (not any(k.kind == "CompoundStmt" for k in d.kids)):
             seen = [self.ev(a) for a in args]
             shapes = [x for x in (shape_in(lv) for _loc, lv in seen) if x]
-            if d.null and r.kind != "CXXConstructor" and not implicit:
+            if d.null and r.kind != "CXXConstructor" and not implicit and not name.startswith("__builtin_"):       # Metal's compiler is a clang too
                 self.diag("C2M112", e, "%s is declared here but defined in another file" % name)
             if name == "operator=" and len(shapes) == 2:
                 self.agree(shapes[0], shapes[1], e)

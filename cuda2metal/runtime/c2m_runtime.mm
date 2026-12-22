@@ -1069,6 +1069,11 @@ cudaError_t cudaLaunchCooperativeKernel(const void*, dim3, dim3, void**, size_t,
     fputs("cuda2metal: Metal cannot make all blocks of a launch wait for each other, so there are no cooperative launches. Split the kernel at the grid's sync()\n", stderr);
     return fail(cudaErrorNotSupported);
 }
+cudaError_t c2mCheckLaunchAttributes(const cudaLaunchConfig_t* c) {
+    if (!c) { LOCK; return fail(cudaErrorInvalidValue); }
+    for (unsigned i = 0; i < c->numAttrs; ++i) if (c->attrs[i].id == cudaLaunchAttributeCooperative && c->attrs[i].val.cooperative) return cudaLaunchCooperativeKernel(nullptr, 1, 1, nullptr, 0, 0);
+    return cudaSuccess;
+}
 
 /* ------------------------------------------------------------------ graphs */
 cudaError_t cudaGraphCreate(cudaGraph_t* g, unsigned) { if (!g) { LOCK; return fail(cudaErrorInvalidValue); } *g = new c2mGraph; return cudaSuccess; }

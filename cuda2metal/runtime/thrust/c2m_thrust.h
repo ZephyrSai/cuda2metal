@@ -15,6 +15,11 @@
 #define C2M_H __host__ inline
 #define C2M_BOTH __host__ __device__
 
+#define THRUST_VERSION 200600
+#define THRUST_MAJOR_VERSION 2
+#define THRUST_MINOR_VERSION 6
+#define THRUST_SUBMINOR_VERSION 0
+#define CCCL_VERSION 2006000
 namespace thrust {
 /* ------------------------------------------------------------------ where to run: every policy means the same here */
 struct execution_policy { __host__ execution_policy on(cudaStream_t) const { return *this; } template <class A> __host__ execution_policy operator()(A&&) const { return *this; } };
@@ -212,6 +217,24 @@ template <class I, class O> C2M_H O adjacent_difference(I a, I b, O o) { detail:
 template <class I, class J, class O> C2M_H O merge(I a, I b, J c, J d, O o) { detail::ready(); return std::merge(a, b, c, d, o); }
 template <class I, class T> C2M_H I lower_bound(I a, I b, const T& v) { detail::ready(); return std::lower_bound(a, b, v); }
 template <class I, class T> C2M_H I upper_bound(I a, I b, const T& v) { detail::ready(); return std::upper_bound(a, b, v); }
+template <class I, class F> C2M_H std::pair<I, I> minmax_element(I a, I b, F f) { detail::ready(); return {std::min_element(a, b, f), std::max_element(a, b, f)}; }
+template <class I, class F> C2M_H void tabulate(I a, I b, F f) { detail::ready(); for (ptrdiff_t i = 0; a != b; ++a, ++i) *a = f(i); }
+template <class I, class O, class F> C2M_H O remove_copy_if(I a, I b, O o, F f) { detail::ready(); for (; a != b; ++a) if (!f(*a)) { *o = *a; ++o; } return o; }
+template <class I, class O, class T> C2M_H O remove_copy(I a, I b, O o, const T& v) { detail::ready(); for (; a != b; ++a) if (!(*a == v)) { *o = *a; ++o; } return o; }
+template <class I, class O, class F, class T> C2M_H O replace_copy_if(I a, I b, O o, F f, const T& v) { detail::ready(); for (; a != b; ++a, ++o) if (f(*a)) *o = v; else *o = *a; return o; }
+template <class I, class O, class Q, class F> C2M_H std::pair<O, Q> partition_copy(I a, I b, O yes, Q no, F f) { detail::ready(); for (; a != b; ++a) if (f(*a)) { *yes = *a; ++yes; } else { *no = *a; ++no; } return {yes, no}; }
+template <class I, class F> C2M_H I stable_partition(I a, I b, F f) { return thrust::partition(a, b, f); }
+template <class I, class F> C2M_H I partition_point(I a, I b, F f) { detail::ready(); return std::partition_point(a, b, f); }
+template <class I, class J> C2M_H std::pair<I, J> mismatch(I a, I b, J c) { detail::ready(); for (; a != b && *a == *c; ++a, ++c) {} return {a, c}; }
+template <class I, class J, class F> C2M_H std::pair<I, J> mismatch(I a, I b, J c, F f) { detail::ready(); for (; a != b && f(*a, *c); ++a, ++c) {} return {a, c}; }
+template <class I, class J> C2M_H J swap_ranges(I a, I b, J c) { detail::ready(); for (; a != b; ++a, ++c) { const detail::value_t<I> v = *a; *a = *c; *c = v; } return c; }
+template <class I, class O> C2M_H O uninitialized_copy(I a, I b, O o) { return thrust::copy(a, b, o); }
+template <class I, class T> C2M_H void uninitialized_fill(I a, I b, const T& v) { thrust::fill(a, b, v); }
+template <class I, class O, class F, class T, class G> C2M_H O transform_exclusive_scan(I a, I b, O o, F f, T r, G g) { detail::ready(); for (; a != b; ++a, ++o) { const T v = f(*a); *o = r; r = g(r, v); } return o; }
+template <class I, class O, class F, class G> C2M_H O transform_inclusive_scan(I a, I b, O o, F f, G g) { detail::ready(); if (a == b) return o; auto r = f(*a); *o = r; for (++a, ++o; a != b; ++a, ++o) { r = g(r, f(*a)); *o = r; } return o; }
+#define C2M_SET(N) template <class I, class J, class O> C2M_H O N(I a, I b, J c, J d, O o) { detail::ready(); return std::N(a, b, c, d, o); } template <class I, class J, class O, class F> C2M_H O N(I a, I b, J c, J d, O o, F f) { detail::ready(); return std::N(a, b, c, d, o, f); }
+C2M_SET(set_union) C2M_SET(set_intersection) C2M_SET(set_difference) C2M_SET(set_symmetric_difference)
+#undef C2M_SET
 typedef std::minstd_rand default_random_engine; typedef std::minstd_rand minstd_rand;
 template <class T = float> using uniform_real_distribution = std::uniform_real_distribution<T>;
 template <class T = int> using uniform_int_distribution = std::uniform_int_distribution<T>;
@@ -220,7 +243,8 @@ namespace random { using thrust::normal_distribution; }
 template <class I, class G> C2M_H void shuffle(I a, I b, G& g) { detail::ready(); std::shuffle(a, b, g); }
 C2M_ALSO(copy) C2M_ALSO(copy_n) C2M_ALSO(copy_if) C2M_ALSO(fill) C2M_ALSO(fill_n) C2M_ALSO(generate) C2M_ALSO(sequence) C2M_ALSO(for_each) C2M_ALSO(for_each_n) C2M_ALSO(transform) C2M_ALSO(transform_if) C2M_ALSO(reduce) C2M_ALSO(transform_reduce) C2M_ALSO(inner_product) C2M_ALSO(inclusive_scan) C2M_ALSO(exclusive_scan)
 C2M_ALSO(sort) C2M_ALSO(stable_sort) C2M_ALSO(sort_by_key) C2M_ALSO(stable_sort_by_key) C2M_ALSO(is_sorted) C2M_ALSO(unique) C2M_ALSO(unique_copy) C2M_ALSO(unique_by_key) C2M_ALSO(reduce_by_key) C2M_ALSO(inclusive_scan_by_key) C2M_ALSO(exclusive_scan_by_key) C2M_ALSO(count) C2M_ALSO(count_if) C2M_ALSO(find) C2M_ALSO(find_if)
-C2M_ALSO(max_element) C2M_ALSO(min_element) C2M_ALSO(minmax_element) C2M_ALSO(all_of) C2M_ALSO(any_of) C2M_ALSO(none_of) C2M_ALSO(equal) C2M_ALSO(remove) C2M_ALSO(remove_if) C2M_ALSO(replace) C2M_ALSO(replace_if) C2M_ALSO(partition) C2M_ALSO(reverse) C2M_ALSO(gather) C2M_ALSO(scatter) C2M_ALSO(adjacent_difference) C2M_ALSO(merge) C2M_ALSO(lower_bound) C2M_ALSO(upper_bound) C2M_ALSO(shuffle)
+C2M_ALSO(max_element) C2M_ALSO(min_element) C2M_ALSO(minmax_element) C2M_ALSO(all_of) C2M_ALSO(any_of) C2M_ALSO(none_of) C2M_ALSO(equal) C2M_ALSO(remove) C2M_ALSO(remove_if) C2M_ALSO(replace) C2M_ALSO(replace_if) C2M_ALSO(partition) C2M_ALSO(reverse) C2M_ALSO(gather) C2M_ALSO(scatter) C2M_ALSO(adjacent_difference) C2M_ALSO(merge) C2M_ALSO(lower_bound) C2M_ALSO(upper_bound) C2M_ALSO(shuffle) C2M_ALSO(tabulate) C2M_ALSO(remove_copy) C2M_ALSO(remove_copy_if) C2M_ALSO(replace_copy_if) C2M_ALSO(partition_copy) C2M_ALSO(stable_partition) C2M_ALSO(partition_point)
+C2M_ALSO(mismatch) C2M_ALSO(swap_ranges) C2M_ALSO(uninitialized_copy) C2M_ALSO(uninitialized_fill) C2M_ALSO(transform_exclusive_scan) C2M_ALSO(transform_inclusive_scan) C2M_ALSO(set_union) C2M_ALSO(set_intersection) C2M_ALSO(set_difference) C2M_ALSO(set_symmetric_difference)
 #undef C2M_ALSO
 #undef C2M_POLICY
 }

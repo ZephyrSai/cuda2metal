@@ -54,6 +54,38 @@ template <class T, int X, BlockScanAlgorithm A = BLOCK_SCAN_RAKING, int Y = 1, i
 };
 #endif
 
+/* ------------------------------------------------------------------ iterators that compute */
+template <class V, class F, class I, class O = ptrdiff_t> struct TransformInputIterator {
+    typedef V value_type; typedef V reference; typedef V* pointer; typedef O difference_type; typedef std::random_access_iterator_tag iterator_category; typedef TransformInputIterator self_type;
+    I from; F f;
+    __host__ __device__ TransformInputIterator(I i, F g) : from(i), f(g) {}
+    __host__ __device__ V operator*() const { return f(*from); } template <class N> __host__ __device__ V operator[](N n) const { return f(from[n]); }
+    __host__ __device__ TransformInputIterator& operator++() { ++from; return *this; } template <class N> __host__ __device__ TransformInputIterator operator+(N n) const { return TransformInputIterator(from + n, f); }
+};
+template <class V, class O = ptrdiff_t> struct CountingInputIterator {
+    typedef V value_type; typedef V reference; typedef V* pointer; typedef O difference_type; typedef std::random_access_iterator_tag iterator_category;
+    V v;
+    __host__ __device__ CountingInputIterator(V x) : v(x) {}
+    __host__ __device__ V operator*() const { return v; } template <class N> __host__ __device__ V operator[](N n) const { return v + (V)n; }
+    __host__ __device__ CountingInputIterator& operator++() { ++v; return *this; } template <class N> __host__ __device__ CountingInputIterator operator+(N n) const { return CountingInputIterator(v + (V)n); }
+};
+template <class V, class O = ptrdiff_t> struct ConstantInputIterator {
+    typedef V value_type; typedef V reference; typedef V* pointer; typedef O difference_type; typedef std::random_access_iterator_tag iterator_category;
+    V v;
+    __host__ __device__ ConstantInputIterator(V x, O = 0) : v(x) {}
+    __host__ __device__ V operator*() const { return v; } template <class N> __host__ __device__ V operator[](N) const { return v; }
+    __host__ __device__ ConstantInputIterator& operator++() { return *this; } template <class N> __host__ __device__ ConstantInputIterator operator+(N) const { return *this; }
+};
+template <class K, class V> struct KeyValuePair { typedef K Key; typedef V Value; K key; V value; };
+/* two buffers that take turns; here the sorted one ends up in the other */
+template <class T> struct DoubleBuffer {
+    T* d_buffers[2]; int selector;
+    __host__ __device__ DoubleBuffer() : selector(0) { d_buffers[0] = d_buffers[1] = 0; }
+    __host__ __device__ DoubleBuffer(T* current, T* other) : selector(0) { d_buffers[0] = current; d_buffers[1] = other; }
+    __host__ __device__ T* Current() { return d_buffers[selector]; } __host__ __device__ T* Alternate() { return d_buffers[selector ^ 1]; }
+};
+template <class T> struct Traits { static const bool PRIMITIVE = std::is_arithmetic<T>::value; static T Max() { return std::numeric_limits<T>::max(); } static T Lowest() { return std::numeric_limits<T>::lowest(); } };
+
 /* host functions: called once without memory to ask how much is needed, then again to do the work */
 #define C2M_CUB(BODY) { if (!temp) { bytes = 1; return cudaSuccess; } if (cudaError_t e = cudaDeviceSynchronize()) return e; BODY return cudaSuccess; }
 #define C2M_CUB_ARGS void *temp, size_t &bytes
@@ -63,6 +95,10 @@ struct DeviceReduce {
     template <class I, class O> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = decltype(value_of(out))(); for (int i = 0; i < n; ++i) r = r + in[i]; *out = r;)
     template <class I, class O> __host__ static cudaError_t Min(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::max(); for (int i = 0; i < n; ++i) if (in[i] < r) r = in[i]; *out = r;)
     template <class I, class O> __host__ static cudaError_t Max(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(auto r = std::numeric_limits<decltype(value_of(out))>::lowest(); for (int i = 0; i < n; ++i) if (r < in[i]) r = in[i]; *out = r;)
+    template <class I, class O> __host__ static cudaError_t ArgMax(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(int at = 0; for (int i = 1; i < n; ++i) if (in[at] < in[i]) at = i; out->key = at; out->value = in[at];)
+    template <class I, class O> __host__ static cudaError_t ArgMin(C2M_CUB_ARGS, I in, O out, int n, cudaStream_t = 0) C2M_CUB(int at = 0; for (int i = 1; i < n; ++i) if (in[i] < in[at]) at = i; out->key = at; out->value = in[at];)
+    template <class K, class U, class I, class O, class N, class Op> __host__ static cudaError_t ReduceByKey(C2M_CUB_ARGS, K keys, U unique, I in, O out, N* count, Op op, int n, cudaStream_t = 0)
+        C2M_CUB(int k = 0; for (int i = 0; i < n; ++k) { const auto key = decltype(value_of(keys))(keys[i]); auto r = decltype(value_of(in))(in[i]); for (++i; i < n && keys[i] == key; ++i) r = op(r, in[i]); unique[k] = key; out[k] = r; } *count = k;)
 };
 struct DeviceScan {
     template <class I, class O, class Op, class T> __host__ static cudaError_t ExclusiveScan(C2M_CUB_ARGS, I in, O out, Op op, T start, int n, cudaStream_t = 0) C2M_CUB(T r = start; for (int i = 0; i < n; ++i) { const T v = in[i]; out[i] = r; r = op(r, v); })
@@ -73,6 +109,10 @@ private:
     template <class T> __host__ static T value_type(const T& v) { return v; }
 };
 struct DeviceRadixSort {
+    template <class K> __host__ static cudaError_t SortKeys(C2M_CUB_ARGS, DoubleBuffer<K>& k, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortKeys(temp, bytes, k.Current(), k.Alternate(), n, from, to, s); if (temp) k.selector ^= 1; return e; }
+    template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, DoubleBuffer<K>& k, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortKeysDescending(temp, bytes, k.Current(), k.Alternate(), n, from, to, s); if (temp) k.selector ^= 1; return e; }
+    template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, DoubleBuffer<K>& k, DoubleBuffer<V>& v, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortPairs(temp, bytes, k.Current(), k.Alternate(), v.Current(), v.Alternate(), n, from, to, s); if (temp) k.selector ^= 1, v.selector ^= 1; return e; }
+    template <class K, class V> __host__ static cudaError_t SortPairsDescending(C2M_CUB_ARGS, DoubleBuffer<K>& k, DoubleBuffer<V>& v, int n, int from = 0, int to = sizeof(K) * 8, cudaStream_t s = 0) { const cudaError_t e = SortPairsDescending(temp, bytes, k.Current(), k.Alternate(), v.Current(), v.Alternate(), n, from, to, s); if (temp) k.selector ^= 1, v.selector ^= 1; return e; }
     template <class K> __host__ static cudaError_t SortKeys(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n);)
     template <class K> __host__ static cudaError_t SortKeysDescending(C2M_CUB_ARGS, const K* in, K* out, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(std::copy(in, in + n, out); std::sort(out, out + n, std::greater<K>());)
     template <class K, class V> __host__ static cudaError_t SortPairs(C2M_CUB_ARGS, const K* ki, K* ko, const V* vi, V* vo, int n, int = 0, int = sizeof(K) * 8, cudaStream_t = 0) C2M_CUB(pairs(ki, ko, vi, vo, n, [=](int a, int b) { return ki[a] < ki[b]; });)
@@ -87,6 +127,24 @@ private:
 struct DeviceSelect {
     template <class I, class F, class O, class N> __host__ static cudaError_t Flagged(C2M_CUB_ARGS, I in, F flags, O out, N* count, int n, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++i) if (flags[i]) out[k++] = in[i]; *count = k;)
     template <class I, class O, class N, class P> __host__ static cudaError_t If(C2M_CUB_ARGS, I in, O out, N* count, int n, P keep, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++i) if (keep(in[i])) out[k++] = in[i]; *count = k;)
+    template <class I, class O, class N> __host__ static cudaError_t Unique(C2M_CUB_ARGS, I in, O out, N* count, int n, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++i) { const auto v = decltype(value_of(in))(in[i]); if (!i || !(v == in[i - 1])) out[k++] = v; } *count = k;)
+};
+struct DevicePartition {            /* the chosen ones in front, the others behind them from the end backwards, as in CUB */
+    template <class I, class O, class N, class P> __host__ static cudaError_t If(C2M_CUB_ARGS, I in, O out, N* count, int n, P keep, cudaStream_t = 0) C2M_CUB(int k = 0; int e = n; for (int i = 0; i < n; ++i) if (keep(in[i])) out[k++] = in[i]; else out[--e] = in[i]; *count = k;)
+    template <class I, class F, class O, class N> __host__ static cudaError_t Flagged(C2M_CUB_ARGS, I in, F flags, O out, N* count, int n, cudaStream_t = 0) C2M_CUB(int k = 0; int e = n; for (int i = 0; i < n; ++i) if (flags[i]) out[k++] = in[i]; else out[--e] = in[i]; *count = k;)
+};
+struct DeviceRunLengthEncode {
+    template <class I, class U, class L, class N> __host__ static cudaError_t Encode(C2M_CUB_ARGS, I in, U unique, L lengths, N* count, int n, cudaStream_t = 0) C2M_CUB(int k = 0; for (int i = 0; i < n; ++k) { const int from = i; const auto v = decltype(value_of(in))(in[i]); while (i < n && in[i] == v) ++i; unique[k] = v; lengths[k] = i - from; } *count = k;)
+};
+struct DeviceHistogram {
+    template <class I, class C, class T> __host__ static cudaError_t HistogramEven(C2M_CUB_ARGS, I in, C* bins, int levels, T lower, T upper, long n, cudaStream_t = 0)
+        C2M_CUB(for (int b = 0; b < levels - 1; ++b) bins[b] = 0; const double width = ((double)upper - (double)lower) / (levels - 1); for (long i = 0; i < n; ++i) if (!(in[i] < lower) && in[i] < upper) ++bins[std::min((int)(((double)in[i] - (double)lower) / width), levels - 2)];)
+    template <class I, class C, class T> __host__ static cudaError_t HistogramRange(C2M_CUB_ARGS, I in, C* bins, int levels, const T* edge, long n, cudaStream_t = 0)
+        C2M_CUB(for (int b = 0; b < levels - 1; ++b) bins[b] = 0; for (long i = 0; i < n; ++i) { const long b = std::upper_bound(edge, edge + levels, (T)in[i]) - edge - 1; if (b >= 0 && b < levels - 1) ++bins[b]; })
+};
+struct DeviceFor {
+    template <class S, class F> __host__ static cudaError_t Bulk(C2M_CUB_ARGS, S n, F f, cudaStream_t = 0) C2M_CUB(for (S i = 0; i < n; ++i) f(i);)
+    template <class I, class S, class F> __host__ static cudaError_t ForEachN(C2M_CUB_ARGS, I first, S n, F f, cudaStream_t = 0) C2M_CUB(for (S i = 0; i < n; ++i) f(first[i]);)
 };
 struct DeviceSegmentedReduce {
     template <class I, class O, class A, class B> __host__ static cudaError_t Sum(C2M_CUB_ARGS, I in, O out, int n, A first, B last, cudaStream_t = 0) C2M_CUB(for (int s = 0; s < n; ++s) { auto r = decltype(value_of(out))(); for (auto i = first[s]; i < last[s]; ++i) r = r + in[i]; out[s] = r; })
