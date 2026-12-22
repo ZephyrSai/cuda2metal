@@ -30,17 +30,19 @@ C2M_D unsigned __sad(int, int, unsigned); C2M_D unsigned __usad(unsigned, unsign
 C2M_D unsigned __funnelshift_l(unsigned, unsigned, unsigned); C2M_D unsigned __funnelshift_r(unsigned, unsigned, unsigned);
 C2M_D int __float_as_int(float); C2M_D unsigned __float_as_uint(float); C2M_D float __int_as_float(int); C2M_D float __uint_as_float(unsigned);
 C2M_D long long __double_as_longlong(double); C2M_D double __longlong_as_double(long long); C2M_D int __double2hiint(double); C2M_D int __double2loint(double); C2M_D double __hiloint2double(int, int);
-C2M_D int __float2int_rz(float); C2M_D int __float2int_rn(float); C2M_D int __float2int_rd(float); C2M_D int __float2int_ru(float); C2M_D unsigned __float2uint_rz(float); C2M_D unsigned __float2uint_rn(float);
 C2M_DT T __ldg(const T* p);
 #undef C2M_D
 #define C2M_D __device__
 #define C2M_DF1(N) C2M_D float N(float);
 #define C2M_DF2(N) C2M_D float N(float, float);
-C2M_DF1(__sinf) C2M_DF1(__cosf) C2M_DF1(__tanf) C2M_DF1(__expf) C2M_DF1(__exp10f) C2M_DF1(__logf) C2M_DF1(__log2f) C2M_DF1(__log10f) C2M_DF1(__saturatef) C2M_DF1(__fsqrt_rn) C2M_DF1(__frsqrt_rn) C2M_DF1(__frcp_rn)
-C2M_DF2(__powf) C2M_DF2(__fdividef) C2M_DF2(__fadd_rn) C2M_DF2(__fsub_rn) C2M_DF2(__fmul_rn) C2M_DF2(__fdiv_rn)
-C2M_D float __fmaf_rn(float, float, float); C2M_D void __sincosf(float, float*, float*);
+C2M_DF1(__sinf) C2M_DF1(__cosf) C2M_DF1(__tanf) C2M_DF1(__expf) C2M_DF1(__exp10f) C2M_DF1(__logf) C2M_DF1(__log2f) C2M_DF1(__log10f) C2M_DF1(__saturatef) C2M_DF1(__frsqrt_rn) 
+C2M_DF2(__powf) C2M_DF2(__fdividef) 
+C2M_D void __sincosf(float, float*, float*);
 C2M_HD float rsqrtf(float) { return 0; } C2M_HD double rsqrt(double) { return 0; } C2M_HD float rcbrtf(float) { return 0; } C2M_HD double rcbrt(double) { return 0; }
 C2M_HD float exp10f(float) { return 0; } C2M_HD double exp10(double) { return 0; } C2M_HD float sinpif(float) { return 0; } C2M_HD float cospif(float) { return 0; } C2M_HD double sinpi(double) { return 0; } C2M_HD double cospi(double) { return 0; }
+C2M_HD double erfinv(double) { return 0; } C2M_HD float erfinvf(float) { return 0; } C2M_HD double erfcinv(double) { return 0; } C2M_HD float erfcinvf(float) { return 0; } C2M_HD double erfcx(double) { return 0; } C2M_HD float erfcxf(float) { return 0; } C2M_HD double normcdf(double) { return 0; } C2M_HD float normcdff(float) { return 0; } C2M_HD double normcdfinv(double) { return 0; } C2M_HD float normcdfinvf(float) { return 0; }
+C2M_HD double rhypot(double, double) { return 0; } C2M_HD float rhypotf(float, float) { return 0; } C2M_HD double norm3d(double, double, double) { return 0; } C2M_HD float norm3df(float, float, float) { return 0; } C2M_HD double norm4d(double, double, double, double) { return 0; } C2M_HD float norm4df(float, float, float, float) { return 0; }
+C2M_HD double rnorm3d(double, double, double) { return 0; } C2M_HD float rnorm3df(float, float, float) { return 0; } C2M_HD double rnorm4d(double, double, double, double) { return 0; } C2M_HD float rnorm4df(float, float, float, float) { return 0; } C2M_HD void sincospi(double, double*, double*) {}
 C2M_HD void sincosf(float, float*, float*) {} C2M_HD void sincos(double, double*, double*) {} C2M_HD void sincospif(float, float*, float*) {}
 C2M_D long long clock64(); C2M_D int clock(); C2M_D void __trap(); C2M_D void __nanosleep(unsigned);
 C2M_HD int min(int a, int) { return a; } C2M_HD unsigned min(unsigned a, unsigned) { return a; } C2M_HD unsigned min(int, unsigned a) { return a; } C2M_HD unsigned min(unsigned a, int) { return a; }
@@ -227,6 +229,8 @@ __device__ float frexp(float, int*);
 __device__ float modff(float, float*);
 __device__ double modf(double, double*);
 __device__ float modf(float, float*);
+__device__ int ilogbf(float); __device__ int ilogb(double); __device__ int ilogb(float); __device__ float scalblnf(float, long); __device__ double scalbln(double, long); __device__ float scalbln(float, long);
+__device__ long long llrintf(float); __device__ long long llrint(double); __device__ long long llrint(float); __device__ long long llroundf(float); __device__ long long llround(double); __device__ long long llround(float);
 __device__ long lrintf(float);
 __device__ long lrint(double);
 __device__ long lroundf(float);
@@ -254,10 +258,8 @@ __device__ void abort();
 namespace std {
 using ::abs; using ::acos; using ::acosf; using ::acosh; using ::acoshf; using ::asin; using ::asinf; using ::asinh; using ::asinhf; using ::atan; using ::atan2; using ::atan2f; using ::atanf; using ::atanh; using ::atanhf; using ::cbrt; using ::cbrtf; using ::ceil; using ::ceilf; using ::copysign; using ::copysignf; using ::cos; using ::cosf; using ::cosh; using ::coshf; using ::erf; using ::erfc; using ::erfcf; using ::erff; using ::exp; using ::exp2; using ::exp2f; using ::expf; using ::expm1; using ::expm1f; using ::fabs; using ::fabsf; using ::fdim; using ::fdimf; using ::floor; using ::floorf; using ::fma; using ::fmaf; using ::fmax; using ::fmaxf; using ::fmin; using ::fminf; using ::fmod; using ::fmodf; using ::frexp; using ::frexpf; using ::hypot; using ::hypotf; using ::isfinite; using ::isinf; using ::isnan; using ::labs; using ::ldexp; using ::ldexpf; using ::lgamma; using ::lgammaf; using ::llabs; using ::log; using ::log10; using ::log10f; using ::log1p; using ::log1pf; using ::log2; using ::log2f; using ::logb; using ::logbf; using ::logf; using ::lrint; using ::lrintf; using ::lround; using ::lroundf; using ::memcpy; using ::memset; using ::modf; using ::modff; using ::nan; using ::nanf; using ::nearbyint; using ::nearbyintf; using ::nextafter; using ::nextafterf; using ::pow; using ::powf; using ::remainder; using ::remainderf; using ::rint; using ::rintf; using ::round; using ::roundf; using ::scalbn; using ::scalbnf; using ::signbit; using ::sin; using ::sinf; using ::sinh; using ::sinhf; using ::sqrt; using ::sqrtf; using ::tan; using ::tanf; using ::tanh; using ::tanhf; using ::tgamma; using ::tgammaf; using ::trunc; using ::truncf;
 }
-__device__ float normcdff(float); __device__ double normcdf(double); __device__ float normcdfinvf(float); __device__ double normcdfinv(double); __device__ float erfinvf(float); __device__ double erfinv(double);
-__device__ double __fma(double, double, double); __device__ double __dmul_rn(double, double); __device__ double __dadd_rn(double, double); __device__ float __fabsf(float);
+__device__ float __fabsf(float);
 template <class T> __device__ T __nv_atomic_load_n(T* p, int); template <class T> __device__ void __nv_atomic_store_n(T* p, T v, int);
 C2M_DT T __ldcg(const T*); C2M_DT T __ldcs(const T*); C2M_DT void __stcg(T*, T); C2M_DT void __stcs(T*, T);
-C2M_D int __double2int_rz(double); C2M_D int __double2int_rn(double); C2M_D int __double2int_rd(double); C2M_D int __double2int_ru(double); C2M_D double __drcp_rn(double);
 __device__ void __assert_rtn(const char*, const char*, int, const char*);
 __device__ unsigned long long atomicMax_system(unsigned long long*, unsigned long long); __device__ int atomicMax_system(int*, int); __device__ int atomicMin_system(int*, int); __device__ unsigned atomicMax_system(unsigned*, unsigned); __device__ unsigned atomicMin_system(unsigned*, unsigned);

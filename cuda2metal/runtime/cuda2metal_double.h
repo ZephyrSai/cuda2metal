@@ -513,16 +513,155 @@ inline f64 hypot(f64 x, f64 y) {
 }
 inline f64 rsqrt(f64 x) { return f64(1) / sqrt(x); }
 inline f64 exp10(f64 x) { return pow(f64(10), x); }
-inline int __double2int_rz(f64 x) { return int(x); }
-inline int __double2int_rn(f64 x) { return int(rint(x)); }
-inline int __double2int_rd(f64 x) { return int(floor(x)); }
-inline int __double2int_ru(f64 x) { return int(ceil(x)); }
-inline f64 __drcp_rn(f64 x) { return f64(1) / x; }
 inline long __double_as_longlong(f64 x) { return long(x.bits); }
 inline f64 __longlong_as_double(long x) { return f64::raw(ulong(x)); }
 inline int __double2hiint(f64 x) { return int(x.bits >> 32); }
 inline int __double2loint(f64 x) { return int(uint(x.bits)); }
 inline f64 __hiloint2double(int h, int l) { return f64::raw(ulong(uint(h)) << 32 | uint(l)); }
+#define C2M_HAS_F64
+#include "c2m_intrinsics.h"
+
+/* ------------------------------------------------------------------ gamma, error functions, norms... each measured against the CPU in tests/programs/more_math.cu */
+namespace c2m {
+constant ulong kGamma[] = {0x3e35ec1275340197ul, 0x3e35372033fab1cbul, 0xbe8b9af0d0892934ul, 0x3eb3045d6e44720dul, 0xbeb4faca92f845e7ul, 0xbef51cef9e68440bul, 0x3f20c8a78a9e1af1ul, 0xbf2c364fccf31d2aul, 0xbf5317112cdf1782ul, 0x3f7d919c527225ddul, 0xbf83b4af284842acul, 0xbfa59af103c33358ul, 0x3fc5512320b43fbful, 0xbfa5815e8fa27070ul, 0xbfe4fcf4026afa2eul, 0x3fe2788cfc6fb619ul};
+constant ulong kErf[] = {0x3dd05ffd737fb32eul, 0xbe1389d4f2641625ul, 0x3e4f7b4bf3b13964ul, 0xbe85f1ecb6f0764cul, 0x3ebb9df224ca4b97ul, 0xbeef4d1e3183f7aeul, 0x3f1f9a321d5b8e1eul, 0xbf4c02db3dac435ful, 0x3f7565bcd0dbaa38ul, 0xbf9b82ce31284e00ul, 0x3fbce2f21a042b30ul, 0xbfd812746b0379e6ul, 0x3fc06eba8214db69ul};
+constant ulong kErfc0[] = {0xbe38ac2d83340122ul, 0x3e573c464532aa6aul, 0xbe72e8eecadc4c66ul, 0x3e90ec5274951bd1ul, 0xbeadc1b11771a0beul, 0x3ec951c53223906aul, 0xbee4f253c3818662ul, 0x3f00d2fecc6491d6ul, 0xbf1a2d853cbb43d1ul, 0x3f33ad6a363fa201ul, 0xbf4c7fcb9bad317ful, 0x3f63d03c55b69e2cul, 0xbf7a5679b6ae6e84ul, 0x3f90a5f46cf01f88ul, 0xbfa3e264555805f0ul, 0x3fb63e40723597bbul, 0xbfc706df898cec91ul, 0x3fd5adf9633cd85eul};
+constant ulong kErfc1[] = {0xbfafa2c1f51d3f3aul, 0xbfb4f8608daadf9aul, 0x3fb7706c995f87b8ul, 0x3fa69b5cbd3a7f19ul, 0xbfba02013f212b9ful, 0xbf9400836d91671cul, 0x3fbd66d33a184e64ul, 0x3f94e347a64d9ddaul, 0xbfc36ffa30e162bbul, 0xbfb6d142becf702bul, 0x3fcb2e2737fc9badul, 0x3fdf643762c5c276ul, 0x3fe1c65214e64442ul, 0x3fdbbb4b72bf870bul};
+constant ulong kErfc2[] = {0x3fc6a1227fac228eul, 0x3f91f1ee10424165ul, 0xbfbe71d78f2107c2ul, 0xbfa9be626c9eb90eul, 0x3fb1d83da23d5857ul, 0x3fb371296bbbc002ul, 0xbf94103dfefd4cd6ul, 0xbfb83e75bdc7c167ul, 0xbfb02293e925a659ul, 0x3fb06fa2698e75b9ul, 0x3fcb7fa459a86dbdul, 0x3fd4829f8477dfb8ul, 0x3fd692b65ea1e7eful, 0x3fd494bb2ce2924ful};
+/* 1/gamma(1+t) = 1 + gamma_part(t) for t in -1/2..1/2 */
+inline f64 gamma_part(f64 t) { return poly(kGamma, 16, t) * t; }
+inline f64 stirling(f64 x) {
+    const f64 r = f64(1) / x, z = r * r;
+    f64 s = f64::raw(0x3f7a41a41a41a41aul); s = fma(s, z, f64::raw(0xbf5f6ab0d9993c7dul)); s = fma(s, z, f64::raw(0x3f4b951e2b18ff23ul)); s = fma(s, z, f64::raw(0xbf43813813813814ul)); s = fma(s, z, f64::raw(0x3f4a01a01a01a01aul)); s = fma(s, z, f64::raw(0xbf66c16c16c16c17ul)); s = fma(s, z, f64::raw(0x3fb5555555555555ul));
+    return fma(x - f64::raw(0x3fe0000000000000ul), log(x) - f64(1), f64::raw(0x3fdacfe390c97d69ul) + r * s);
+}
+/* exp(x*x) * erfc(x) for x >= 0.8 */
+inline f64 erfcx_part(f64 x) {
+    if (x < f64(2)) return poly(kErfc0, 18, x - f64::raw(0x3ff6666666666666ul));
+    const f64 t = f64(1) / fma(x, f64::raw(0x3fe0000000000000ul), f64(1));
+    return t * (x < f64(6) ? poly(kErfc1, 14, t - f64::raw(0x3fd8000000000000ul)) : poly(kErfc2, 14, t - f64::raw(0x3fc0000000000000ul)));
+}
+inline f64 erf_part(f64 x) { return fma(poly(kErf, 13, x * x), x, x); }
+inline f64 norm4(f64 a, f64 b, f64 c, f64 d) {
+    a = fabs(a); b = fabs(b); c = fabs(c); d = fabs(d);
+    const f64 m = fmax(fmax(a, b), fmax(c, d));
+    if (isinf(a) || isinf(b) || isinf(c) || isinf(d)) return f64::raw(kInf);
+    if (!(m > f64(0))) return a + b + c + d;
+    int e; frexp(m, &e);
+    a = ldexp(a, -e); b = ldexp(b, -e); c = ldexp(c, -e); d = ldexp(d, -e);
+    return ldexp(sqrt(fma(a, a, fma(b, b, fma(c, c, d * d)))), e);
+}
+}
+inline f64 erfc(f64 x) {
+    if (isnan(x)) return x;
+    if (x < f64::raw(0x3fe999999999999aul)) return x < f64(-6) ? f64(2) : x < f64(-0.8f) ? f64(2) - exp(-(x * x)) * c2m::erfcx_part(-x) : f64(1) - c2m::erf_part(x);
+    if (x > f64(28)) return f64(0);
+    const f64 s = x * x, e = fma(x, x, -s);                 /* x*x in two parts, so exp(-x*x) keeps its digits */
+    return exp(-s) * (f64(1) - e) * c2m::erfcx_part(x);
+}
+inline f64 erf(f64 x) { const f64 a = fabs(x); return isnan(x) ? x : a < f64(1) ? c2m::erf_part(x) : a > f64(6) ? copysign(f64(1), x) : copysign(f64(1) - erfc(a), x); }
+inline f64 erfcx(f64 x) {
+    if (isnan(x)) return x;
+    if (x >= f64::raw(0x3fe999999999999aul)) return isinf(x) ? f64(0) : c2m::erfcx_part(x);
+    const f64 s = x * x;
+    return exp(s) * (f64(1) + fma(x, x, -s)) * erfc(x);
+}
+/* a float estimate, then Halley's method */
+inline f64 erfcinv(f64 y) {
+    if (!(y > f64(0)) || !(y < f64(2))) return y == f64(0) ? f64::raw(0x7ff0000000000000ul) : y == f64(2) ? -f64::raw(0x7ff0000000000000ul) : f64::raw(0x7ff8000000000000ul);
+    const bool low = y > f64(1);
+    const f64 q = low ? f64(2) - y : y, a = f64(1) - q;
+    f64 z = a * f64(c2m::erfinv_part(float(-log(q * (f64(2) - q)))));
+    for (int i = 0; i < 2; ++i) {
+        const f64 off = q > f64(0.5f) ? a - erf(z) : erfc(z) - q, d = off / (exp(-(z * z)) * f64::raw(0xbff20dd750429b6dul));
+        z -= d / fma(z, d, f64(1));
+    }
+    return low ? -z : z;
+}
+inline f64 erfinv(f64 x) {
+    const f64 a = fabs(x);
+    if (!(a < f64(1))) return a == f64(1) ? copysign(f64::raw(0x7ff0000000000000ul), x) : f64::raw(0x7ff8000000000000ul);
+    if (a > f64(0.5f)) return copysign(erfcinv(f64(1) - a), x);
+    f64 z = a * f64(c2m::erfinv_part(float(-log((f64(1) - a) * (f64(1) + a)))));
+    for (int i = 0; i < 2; ++i) { const f64 d = (erf(z) - a) / (exp(-(z * z)) * f64::raw(0x3ff20dd750429b6dul)); z -= d / fma(z, d, f64(1)); }
+    return copysign(z, x);
+}
+inline f64 normcdfinv(f64 p) { return f64::raw(0xbff6a09e667f3bcdul) * erfcinv(f64(2) * p); }
+inline f64 normcdf(f64 x) {
+    const f64 a = x * f64::raw(0xbfe6a09e667f3bcdul), e = fma(x, f64::raw(0xbfe6a09e667f3bcdul), -a) + x * f64::raw(0x3c8bdd3413b26456ul), r = f64(0.5f) * erfc(a);
+    return a > f64(1) ? fma(f64(-2) * a * e, r, r) : r;
+}
+inline f64 sinpi(f64 x) {
+    if (!isfinite(x)) return f64::raw(0x7ff8000000000000ul);
+    const f64 n = rint(x * f64(2)), r = (x - n * f64(0.5f)) * f64::raw(0x400921fb54442d18ul);
+    const int q = int(long(fmod(n, f64(4)))) & 3;
+    const f64 v = q & 1 ? c2m::cos_part(r) : c2m::sin_part(r);
+    return r == f64(0) && !(q & 1) ? copysign(f64(0), x) : q & 2 ? -v : v;
+}
+inline f64 cospi(f64 x) {
+    if (!isfinite(x)) return f64::raw(0x7ff8000000000000ul);
+    const f64 n = rint(x * f64(2)), r = (x - n * f64(0.5f)) * f64::raw(0x400921fb54442d18ul);
+    const int q = int(long(fmod(n, f64(4)))) & 3;
+    if (r == f64(0) && (q & 1)) return f64(0);
+    const f64 v = q & 1 ? c2m::sin_part(r) : c2m::cos_part(r);
+    return q == 1 || q == 2 ? -v : v;
+}
+inline f64 tgamma(f64 x) {
+    if (isnan(x) || x == f64::raw(0x7ff0000000000000ul)) return x;
+    if (x == f64(0)) return copysign(f64::raw(0x7ff0000000000000ul), x);
+    if (x < f64(0) && x == rint(x)) return f64::raw(0x7ff8000000000000ul);
+    if (x > f64(172)) return f64::raw(0x7ff0000000000000ul);
+    if (x < f64(-185)) return int(floor(x)) & 1 ? -f64(0) : f64(0);
+    const int k = int(rint(x));
+    const f64 g = f64(1) + c2m::gamma_part(x - f64(k));
+    f64 p = k > 0 ? f64(1) / g : f64(1), e = f64(0);
+    for (int j = k > 0 ? 1 : 0; j < (k > 0 ? k : 1 - k); ++j) { const f64 f = k > 0 ? x - f64(j) : x + f64(j), q = p * f; e = fma(e, f, fma(p, f, -q)); p = q; }
+    if (k > 0) return isinf(p) ? p : p + e;
+    return f64(1) / ((p + e) * g);
+}
+inline f64 lgamma(f64 x) {
+    if (isnan(x)) return x;
+    if (isinf(x) || (x <= f64(0) && x == rint(x))) return f64::raw(0x7ff0000000000000ul);
+    if (x >= f64(10)) return c2m::stirling(x);
+    if (x < f64(-10)) return -log(fabs(x * sinpi(x - rint(x)))) + f64::raw(0x3ff250d048e7a1bdul) - c2m::stirling(-x);
+    const int k = int(rint(x));
+    const f64 t = x - f64(k), part = c2m::gamma_part(t);
+    if (k == 2) return -log1p((part - t) / (f64(1) + t));
+    const f64 g = log1p(part);
+    if (k == 1) return -g;
+    f64 p = f64(1);
+    for (int j = k > 0 ? 1 : 0; j < (k > 0 ? k : 1 - k); ++j) p = p * (k > 0 ? x - f64(j) : x + f64(j));
+    const f64 l = log(fabs(p));
+    return (k > 0 ? l : -l) - g;
+}
+inline f64 asinh(f64 x) { const f64 a = fabs(x); return copysign(a > f64(0x1p28f) ? log(a) + f64::raw(0x3fe62e42fefa39eful) : log1p(a + a * a / (f64(1) + sqrt(fma(a, a, f64(1))))), x); }
+inline f64 acosh(f64 x) { const f64 t = x - f64(1); return x < f64(1) ? f64::raw(0x7ff8000000000000ul) : x > f64(0x1p28f) ? log(x) + f64::raw(0x3fe62e42fefa39eful) : log1p(t + sqrt(t * (t + f64(2)))); }
+inline f64 atanh(f64 x) { const f64 a = fabs(x); return copysign(f64(0.5f) * log1p(f64(2) * a / (f64(1) - a)), x); }
+inline f64 fdim(f64 a, f64 b) { return isnan(a) || isnan(b) ? f64::raw(0x7ff8000000000000ul) : a > b ? a - b : f64(0); }
+inline f64 nextafter(f64 x, f64 y) { return isnan(x) || isnan(y) ? f64::raw(0x7ff8000000000000ul) : x == y ? y : c2m::real<f64>::step(x, y > x); }
+inline int ilogb(f64 x) { if (x == f64(0) || isnan(x)) return -2147483647 - 1; if (isinf(x)) return 2147483647; int e; frexp(x, &e); return e - 1; }
+inline f64 logb(f64 x) { return x == f64(0) ? -f64::raw(0x7ff0000000000000ul) : isfinite(x) ? f64(ilogb(x)) : x * x; }
+inline f64 remainder(f64 x, f64 y) {
+    const f64 b = fabs(y);
+    if (isnan(x) || isnan(y) || isinf(x) || b == f64(0)) return f64::raw(0x7ff8000000000000ul);
+    if (isinf(y)) return x;
+    f64 a = isinf(b + b) ? fabs(x) : fmod(fabs(x), b + b);
+    if (a > b * f64(0.5f)) { a -= b; if (a >= b * f64(0.5f)) a -= b; }
+    return signbit(x) ? -a : a;
+}
+inline f64 rcbrt(f64 x) { return f64(1) / cbrt(x); }
+inline f64 rhypot(f64 x, f64 y) { return f64(1) / hypot(x, y); }
+inline f64 norm3d(f64 a, f64 b, f64 c) { return c2m::norm4(a, b, c, f64(0)); }
+inline f64 norm4d(f64 a, f64 b, f64 c, f64 d) { return c2m::norm4(a, b, c, d); }
+inline f64 rnorm3d(f64 a, f64 b, f64 c) { return f64(1) / c2m::norm4(a, b, c, f64(0)); }
+inline f64 rnorm4d(f64 a, f64 b, f64 c, f64 d) { return f64(1) / c2m::norm4(a, b, c, d); }
+inline long llrint(f64 x) { return long(rint(x)); }
+inline long llround(f64 x) { return long(round(x)); }
+inline f64 scalbln(f64 x, long n) { return ldexp(x, (int)clamp(n, -3000l, 3000l)); }
+#define C2M_POINTERS(AS) inline f64 modf(f64 x, AS f64* i) { const f64 t = trunc(x); *i = t; return isinf(x) ? copysign(f64(0), x) : copysign(x - t, x); } \
+    inline void sincospi(f64 x, AS f64* s, AS f64* c) { *s = sinpi(x); *c = cospi(x); }
+C2M_POINTERS(thread) C2M_POINTERS(device) C2M_POINTERS(threadgroup)
+#undef C2M_POINTERS
 
 /* ------------------------------------------------------------------ double2, double3, double4 and cuDoubleComplex */
 struct alignas(16) f64x2 { f64 x, y; };
