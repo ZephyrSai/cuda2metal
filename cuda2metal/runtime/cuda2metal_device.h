@@ -86,6 +86,7 @@ typedef uint u_int32_t;
 typedef ulong u_int64_t;
 #define C2M_ONE(T, S) struct T##1 { S x; }; inline T##1 make_##T##1(S x) { T##1 r; r.x = x; return r; }
 C2M_ONE(char, char) C2M_ONE(uchar, uchar) C2M_ONE(short, short) C2M_ONE(ushort, ushort) C2M_ONE(int, int) C2M_ONE(uint, uint) C2M_ONE(float, float)
+C2M_ONE(long, long) C2M_ONE(ulong, ulong) C2M_ONE(longlong, long) C2M_ONE(ulonglong, ulong)
 #undef C2M_ONE
 /* CUDA's 3-component vectors are tightly packed, so they become Metal's packed_ types */
 #define C2M_MAKE(T, S)                                                                   \
@@ -97,6 +98,10 @@ C2M_MAKE(long, long) C2M_MAKE(ulong, ulong)
 #undef C2M_MAKE
 inline long2 make_longlong2(long x, long y) { return long2(x, y); }
 inline ulong2 make_ulonglong2(ulong x, ulong y) { return ulong2(x, y); }
+inline packed_long3 make_longlong3(long x, long y, long z) { return packed_long3(x, y, z); }
+inline packed_ulong3 make_ulonglong3(ulong x, ulong y, ulong z) { return packed_ulong3(x, y, z); }
+inline long4 make_longlong4(long x, long y, long z, long w) { return long4(x, y, z, w); }
+inline ulong4 make_ulonglong4(ulong x, ulong y, ulong z, ulong w) { return ulong4(x, y, z, w); }
 
 namespace c2m {
 template <class T> struct remove_space { typedef T type; };

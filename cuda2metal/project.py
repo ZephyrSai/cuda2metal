@@ -83,11 +83,23 @@ class Project:
                 m = re.search(r"'([^']+)' file not found", e)
                 key = re.split(r"[/_.]", m.group(1))[0] if m else ""
                 library |= key in LIBRARIES or any(key.startswith(k) for k in LIBRARIES if len(k) > 3)
+            said = set()
             for e in u.errors[:20]:
                 self.parse_errors.append(e)
                 if library:
                     break           # everything after the missing library header would be noise; _host_scan reports it
-                self.diags.add("C2M203", (f, 1), re.sub(r"^.*?error: ", "", e.split("\n")[0]))
+                m = re.match(r"(.*?):(\d+):\d+: (?:fatal )?error: (.*)", e)
+                where = (os.path.realpath(m.group(1)), int(m.group(2))) if m else (f, 1)
+                name = re.search(r"undeclared identifier '(\w+)'", e)
+                name = name.group(1) if name else ""
+                if re.match(r"(tex|surf)[A-Z1-3]|__[a-z]|atomic[A-Z]", name):
+                    self.diags.add("C2M112", where, name)
+                    said.add(where)
+                if where in said:
+                    continue        # one error on a line tends to bring others with it
+                said.add(where)
+                if not re.match(r"cuda[A-Z]|cu[A-Z]|cublas|cufft|curand", name):      # _host_scan has these
+                    self.diags.add("C2M203", where, m.group(3) if m else e.split("\n")[0])
             text = u.metal_source()
             if any(re.search(r"\bcudaHostRegister\b", u.src(p).text) for p in u.files):
                 self._managed_pointers(u)
@@ -163,7 +175,7 @@ class Project:
         """turns a compiler's errors about the generated files into messages about the CUDA source; returns how many it could place"""
         if any(d[0] == "C2M203" for d in self.diags.items):
             return 0                                        # the source itself was not understood: these errors only follow from that
-        known = {where for code, where, _, _ in self.diags.blocking if code != "C2M204"}
+        known = {where for _code, where, _, _ in self.diags.blocking}
         placed, waiting = 0, None
         for text in log.split("\n"):
             m = re.match(r"(\S.*?):(\d+):(\d+): (?:fatal )?(error|note): (.*)", text)
@@ -182,6 +194,7 @@ class Project:
             if at is None:
                 continue                                    # inside the kit's own headers: one of the notes that follow says who used it
             if at not in known:
+                known.add(at)                               # what else is said about this line mostly follows from the first error
                 self.diags.add("C2M204", at, "%s (%s:%s)" % (waiting, m.group(1), m.group(2)))
             placed += 1
             waiting = None

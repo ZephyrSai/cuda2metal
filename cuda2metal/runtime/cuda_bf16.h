@@ -15,7 +15,7 @@ struct __nv_bfloat16 {
         u += 0x7fff + ((u >> 16) & 1);
         __x = (unsigned short)(u >> 16);
     }
-    __nv_bfloat16(double f) : __nv_bfloat16((float)f) {}
+    __nv_bfloat16(double f) : __nv_bfloat16(c2m::odd(f)) {}
     __nv_bfloat16(int f) : __nv_bfloat16((float)f) {}
     operator float() const { const uint32_t u = (uint32_t)__x << 16; float f; memcpy(&f, &u, 4); return f; }
     __nv_bfloat16& operator+=(__nv_bfloat16 b) { return *this = __nv_bfloat16((float)*this + (float)b); }

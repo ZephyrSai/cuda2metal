@@ -132,6 +132,7 @@ class Variant:
         self.in_macro = []
         self.constants = {}         # for lambdas: constants of the host function around it
         self.samples = []           # cursors of the instantiations merged here
+        self.values = []            # functions it stores or hands over: (where, name, what is called)
 
     def need(self, h):
         if h not in self.hidden:
@@ -192,6 +193,7 @@ class Unit:
         self.functions, self.fields, self.conflicts = {}, {}, []
         self.contexts, self.globals, self.unique, self.in_macro = {}, {}, {}, {}
         self.kernels = []
+        self.stored = set()                 # functions that are used as values: these can only have the parameters they were written with
         if hasattr(self, "_project"):
             del self._project
         text = self.src(self.path).text
@@ -396,7 +398,7 @@ class Unit:
         while queue:
             c = queue.pop()
             for x in c.walk():
-                if x.kind == "DeclRefExpr" and x.start[0] == self.path and x.start[1] < self._end and (x.referenced.null or x.referenced.kind == "OverloadedDeclRef"):
+                if x.kind == "DeclRefExpr" and self.is_project(x.start[0]) and (x.start[0] != self.path or x.start[1] < self._end) and (x.referenced.null or x.referenced.kind == "OverloadedDeclRef"):
                     hidden.append(x)
                 if x.kind == "LambdaExpr":
                     exprs[x.type.canonical.decl.usr] = (x, c)
@@ -417,15 +419,19 @@ class Unit:
                         found[u] = d
                 elif not d.template.null or d.parent.kind != "TranslationUnit":
                     queue.append(d)
-        asides = []
+        asides, at = [], {}
         for x in hidden:
-            if any("attribute(global)" in o.attrs for k in x.kids if k.kind == "OverloadedDeclRef" for o in k.candidates):
+            if any(o.kind == "FunctionTemplate" and self.is_project(o.location[0]) for k in x.kids if k.kind == "OverloadedDeclRef" for o in k.candidates):
                 it, text = self.item_at(x.start[:2]), self.src(x.start[0]).text[x.start[1]:x.end[1]]
                 if it is not None and "<" in text:
                     ns = [n for n in it.ns if n]
-                    asides.append("%sstatic auto* c2m_aside_%%d = &%s;%s" % ("".join("namespace %s { " % n for n in ns), text, " }" * len(ns)))
-        asides = [a % n for n, a in enumerate(dict.fromkeys(asides))]
-        if asides and not self.asides:
+                    asides.append("%sstatic auto* c2m_aside_%%d = &%s;%s" % ("".join("namespace %s { " % n for n in ns), text.replace("%", "%%"), " }" * len(ns)))
+                    at[x.start[:2]] = asides[-1]
+        number = {a: n for n, a in enumerate(dict.fromkeys(asides))}
+        asides = [a % n for a, n in number.items()]
+        seen_aside = {c.name: next((x.referenced for x in c.walk() if x.kind == "DeclRefExpr" and x.referenced.kind in FUNCS), None) for a in self.aside_cursors for c in a.walk() if c.kind == "VarDecl"}
+        self.resolved = {where: seen_aside.get("c2m_aside_%d" % number[a]) for where, a in at.items()}
+        if asides != self.asides:
             self.asides = asides
             return True
         for u, c in found.items():
@@ -532,6 +538,11 @@ class Unit:
             stack.extend(c.variant for _o, _p, c, _a in v.calls)
         for f in self.functions.values():
             f.variants = {k: v for k, v in f.variants.items() if id(v) in seen}
+        for v in self.reached:                  # a pointer to a function has no room for what Metal hands over as extra arguments
+            for e, name, cx in v.values:
+                needs = [h[1] if h[0] != "global" else self.globals[h[1]].name for h in cx.variant.hidden]
+                if needs:
+                    v.diags.append(("C2M119", e.start[:2], "%s uses %s" % (name, ", ".join(sorted(needs)))))
 
     def analyze(self, cursor, spaces, this, shape=None, ret=None):
         """`ret`: what it returns, for the body of a template, which has no types of its own yet"""
@@ -713,7 +724,7 @@ class Flow:
             self.settled = settled
             for _ in range(8):
                 self.changed = False
-                self.edits, self.calls, self.literals, self.diags = Edits(), [], [], []
+                self.edits, self.calls, self.literals, self.diags, self.values = Edits(), [], [], [], []
                 self.hidden, self.flags, self.double, self.in_macro, self.unused = [], set(), False, [], set()
                 self.ret_locs, self.int_double = [], []
                 self.local_guard, self.in_lambda, self.guarded_lambda = False, False, False
@@ -736,6 +747,7 @@ class Flow:
         v = self.variant
         v.edits = v.edits.merged(self.edits)
         have = {(p, id(c.variant)) for _f, p, c, _a in v.calls}
+        v.values = self.values
         v.calls += [x for x in self.calls if x[1] is None or (x[1], id(x[2].variant)) not in have]
         v.literals += self.literals
         if self.fn.file.startswith(KIT):        # a problem inside the kit's own headers belongs to the line that led there: _call
@@ -1045,7 +1057,7 @@ class Flow:
             self.in_macro.append((True, macro))
             return out
         src = self.unit.src(f)
-        local = self.fn.is_ctor or self.fn.name.startswith("operator") or self.in_lambda
+        local = self.fn.is_ctor or self.fn.name.startswith("operator") or self.in_lambda or self.fn.loc in self.unit.stored
         if not local:
             self._hidden(("extra", "guard"))
         elif self.in_lambda:
@@ -1313,6 +1325,8 @@ class Flow:
 
     def _DeclRefExpr(self, e):
         r = e.referenced
+        if r.null or r.kind == "OverloadedDeclRef":
+            r = self.unit.resolved.get(e.start[:2]) or r
         loc = r.location[:2]
         if self.closure and loc not in self.vars and r.kind in ("VarDecl", "ParmDecl") and r.parent.kind in FUNCS and not r.is_static:
             return self._capture(r, e)
@@ -1329,8 +1343,11 @@ class Flow:
                 return (lv[0], lv[1:])
             return ("thread", lv)
         if r.kind in FUNCS:
-            if e.start[:2] != self.callee and self.unit.is_project(loc[0]) and r.kind != "CXXMethod":
-                self.diag("C2M119", e, r.name)
+            if e.start[:2] != self.callee and self.unit.is_project(loc[0]) and (r.kind != "CXXMethod" or r.is_static_method):
+                self._function_value(e, r)
+            for k in e.kids:                        # apply<twice>(x)
+                if k.kind == "DeclRefExpr" and k.referenced.kind in FUNCS:
+                    self.ev(k)
             self._rename(e, r)
             return (None, [])
         if r.kind != "VarDecl":
@@ -1488,6 +1505,7 @@ class Flow:
             self.ev(a)
             return self.ev(b)
         la, lb = self.rvalue(a), self.rvalue(b)
+        self._wide(e, op)
         if e.type.is_pointer:
             return (None, la if a.type.is_pointer or a.type.is_array else lb)
         return (None, [])
@@ -1495,7 +1513,15 @@ class Flow:
     def _CompoundAssignOperator(self, e):
         r = self.ev(e.kids[0])
         self.ev(e.kids[-1])
+        if self.unit.is_project(e.start[0]):
+            op = self.unit.src(e.start[0]).next(e.kids[0].end[1])
+            self._wide(e, op.text if op else "")
         return r
+
+    def _wide(self, e, op):
+        """adding, shifting and comparing 128-bit integers works; Metal's compiler accepts the rest too, but then the driver's compiler crashes"""
+        if op[:1] in ("*", "/", "%") and "__int128" in e.type.canonical.spelling:
+            self.diag("C2M112", e, "%s on __int128; for the high half of a product there are __umul64hi and __mul64hi" % op)
 
     def _ConditionalOperator(self, e):
         self.ev(e.kids[0])
@@ -1694,6 +1720,21 @@ class Flow:
                 r = a.referenced
                 if self.unit.blank(r.type):
                     self.flow(self._field(self.shape, r), self.rvalue(b), b)
+
+    def _function_value(self, e, r):
+        """a function that is stored, handed over or given to a template"""
+        d = r.definition
+        name = r.name.split("<")[0]
+        if d.null or any(levels_of(p.type) for p in d.args) or levels_of(d.result) or any(self.unit.is_split(record_of(p.type)) for p in d.args):
+            self.diag("C2M119", e, "%s takes a pointer or a reference" % name if not d.null else name)
+            return
+        if d.location[:2] not in self.unit.stored:
+            self.unit.stored.add(d.location[:2])
+            self.unit.changed = True
+        cx = self.unit.analyze(d, tuple(() for _p in d.args), None)
+        self.calls.append((self.fn, None, cx, False))
+        self.values.append((e, name, cx))
+        self.diag("C2M013", e, name)
 
     # -------------------------------------------------- calls
     def _rename(self, e, r):
@@ -1994,6 +2035,8 @@ class Flow:
             self.diag("C2M107", e, "a barrier across the whole grid")
         if name in NO_METAL:
             self.diag("C2M112", e, name)
+        if name == "tiled_partition" and r.template_args and (r.template_args[0] or "").isdigit() and int(r.template_args[0]) > 32:
+            self.diag("C2M112", e, "a tile of %s threads: Metal's SIMD-groups have 32" % r.template_args[0])
         if name in ("malloc", "free", "operator new", "operator delete"):
             self.diag("C2M105", e, name)
         if name in ("clock", "clock64"):
