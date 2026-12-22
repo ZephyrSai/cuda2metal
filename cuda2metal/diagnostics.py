@@ -33,6 +33,9 @@ CODES = {
     "C2M011": (WARN, "return before a barrier",
                "The kernel can return while other threads of the block still have a barrier ahead of them. CUDA lets the others carry on. Metal expects every thread to reach every barrier, and the GPU may wait for ever, which can freeze the Mac.",
                "Instead of returning, keep the thread going and skip its work: wrap the work in if (...). `cuda2metal check` runs the kernel on the CPU first and does not give it to the GPU if this happens."),
+    "C2M013": (WARN, "function used as a value",
+               "The function is stored in a variable, handed to another function or given to a template. Metal's compiler accepts that and it gives the right results on the Macs it was tried on, but Apple's documentation describes only visible function tables for choosing a function at run time.",
+               "Run `cuda2metal check`. If a kernel comes out different, use a switch, or a struct with operator() as a template parameter."),
     # things that need a person
     "C2M012": (NOTE, "struct printed for several memory spaces",
                "Values of this struct point to different kinds of memory (device, threadgroup, thread) in different places. Metal puts the memory space in the pointer's type, so the file has one struct per combination, for example Span and Span_threadgroup.",
@@ -55,7 +58,7 @@ CODES = {
     "C2M116": (STOP, "64-bit atomic operation", "Metal has no 64-bit compare-and-swap, exchange or bitwise atomics.", "Use 32-bit values, or pack the update so that a 64-bit min/max does the job."),
     "C2M117": (STOP, "atomic on double", "There are no atomic operations on emulated double.", "Accumulate per block and combine at the end, or use float."),
     "C2M118": (STOP, "recursion", "Metal does not support recursive functions. Its compiler accepts them and the GPU then returns wrong results, so the generated file contains an #error.", "Rewrite it as a loop with an explicit stack array."),
-    "C2M119": (STOP, "function pointers", "A Metal shader cannot pick a function at run time through an ordinary pointer.", "Use a switch, or make the function a template parameter (a struct with operator())."),
+    "C2M119": (STOP, "function pointers", "A function that takes pointers, or that uses threadIdx, shared memory, __constant__ data or the like, gets extra parameters or memory spaces in Metal, so a pointer to it no longer fits.", "Use a switch, or a struct with operator() as a template parameter."),
     # problems on the host side
     "C2M201": (STOP, "host library", "The program calls a GPU library that does not exist on macOS.", "See the library table in docs/porting-guide.md for the closest Apple framework."),
     "C2M202": (STOP, "CUDA API not implemented", "c2m_runtime.mm does not have this function.", "Add it, or restructure the call. docs/api-coverage.md lists what exists."),

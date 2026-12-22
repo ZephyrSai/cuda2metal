@@ -16,7 +16,7 @@ KEYWORDS = {"kernel", "vertex", "fragment", "device", "constant", "thread", "thr
 TYPE_WORDS = {"half", "half2", "half3", "half4", "bfloat", "bfloat2", "bfloat3", "bfloat4", "uint", "uchar", "ushort", "ulong"}     # fine as variable names in C++, types in Metal
 # vector types that Metal has or has reserved: a project's own int8, float16 or simd needs another name
 RESERVED = re.compile(r"(?:simd_)?(?:packed_)?(?:bool|char|uchar|short|ushort|int|uint|long|ulong|llong|ullong|half|bfloat|float|double|quad)(?:2|3|4|8|16)(?:x[234])?$|(?:quad|llong|ullong|complex|imaginary|simd|metal)$")
-METAL_TYPES = {"array", "vec", "matrix", "sampler", "atomic", "access", "filter", "address", "coord", "tuple", "uniform", "bias", "level", "gradient", "packed_vec", "tensor", "extents", "patch"}
+METAL_TYPES = {"half", "bfloat", "array", "vec", "matrix", "sampler", "atomic", "access", "filter", "address", "coord", "tuple", "uniform", "bias", "level", "gradient", "packed_vec", "tensor", "extents", "patch"}
 METAL_FUNCS = set("""abs absdiff acos acosh addsat all any asin asinh atan atan2 atanh ceil clamp clz copysign cos cosh cospi cross ctz deinterleave determinant distance distance_squared
 divide dot exp exp10 exp2 extract_bits fabs faceforward fdim floor fma fmax fmax3 fmedian3 fmin fmin3 fmod fract frexp hadd ilogb insert_bits interleave isfinite isinf isnan isnormal isordered
 isunordered ldexp length length_squared log log10 log2 mad24 madhi madsat max max3 median3 min min3 mix modf mul24 mulhi nextafter normalize popcount pow powr reflect refract reverse_bits rhadd
@@ -175,7 +175,7 @@ class MetalUnit(Unit):
     # ---------------------------------------------------------------- names
     def renamed(self, d):
         name = d.name.split("<")[0]
-        if name.startswith("operator") or name not in METAL_FUNCS | COMPAT | KEYWORDS or d.parent.kind in RECORDS:
+        if name.startswith("operator") or name not in METAL_FUNCS | COMPAT | KEYWORDS | METAL_TYPES and not RESERVED.match(name) or d.parent.kind in RECORDS:
             return None
         if d.parent.kind == "Namespace" and d.parent.name and not d.parent.name.startswith("("):
             return None

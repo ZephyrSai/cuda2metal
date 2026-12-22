@@ -3,6 +3,11 @@
  * the CPU checker; only the first section differs. */
 #ifndef C2M_GROUPS
 #define C2M_GROUPS
+#ifdef C2M_PARSE                      /* the translator says which line asks for a wider tile */
+#define C2M_ANY_TILE true
+#else
+#define C2M_ANY_TILE false
+#endif
 #ifdef __METAL_VERSION__
 #define C2M_GF inline
 #define C2M_MF
@@ -160,7 +165,7 @@ inline thread_block this_thread_block() { return {threadIdx, blockDim, blockIdx,
 inline grid_group this_grid() { return {threadIdx, blockDim, blockIdx, gridDim}; }
 inline coalesced_group coalesced_threads(C2M_AT0) { return {(unsigned)c2m::cpu::me->lane, c2m::awake(C2M_ON0), 0, 1}; }
 #endif
-template <unsigned N> C2M_GF thread_block_tile<N> tiled_partition(thread_block g) { static_assert(N <= 32 && (N & (N - 1)) == 0, "a tile has 1, 2, 4, 8, 16 or 32 threads here"); thread_block_tile<N> t; t.lane = g.lane; t.rank = g.thread_rank(); t.total = g.size(); return t; }
+template <unsigned N> C2M_GF thread_block_tile<N> tiled_partition(thread_block g) { static_assert((N <= 32 || C2M_ANY_TILE) && (N & (N - 1)) == 0, "a tile has 1, 2, 4, 8, 16 or 32 threads here"); thread_block_tile<N> t; t.lane = g.lane; t.rank = g.thread_rank(); t.total = g.size(); return t; }
 template <unsigned N, unsigned M, class P> C2M_GF thread_block_tile<N, thread_block_tile<M, P> > tiled_partition(thread_block_tile<M, P> g) { static_assert(N <= M && (N & (N - 1)) == 0, "a tile has 1, 2, 4, 8, 16 or 32 threads here"); thread_block_tile<N, thread_block_tile<M, P> > t; t.lane = g.lane; t.rank = g.thread_rank(); t.total = M; return t; }
 C2M_GF coalesced_group tiled_partition(coalesced_group g, unsigned n) {
     coalesced_group r = g;

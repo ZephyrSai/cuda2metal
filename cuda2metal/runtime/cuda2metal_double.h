@@ -686,6 +686,22 @@ inline f64x2 cuCdiv(f64x2 a, f64x2 b) {
     return make_double2((px * qx + py * qy) * o, (py * qx - px * qy) * o);
 }
 inline f64 cuCabs(f64x2 a) { return hypot(a.x, a.y); }
+struct double1 { f64 x; };
+inline double1 make_double1(f64 x) { double1 r; r.x = x; return r; }
+namespace c2m {
+/* to float with the last bit set if anything was lost: rounding that to half or bfloat gives what rounding once would */
+inline float odd(f64 x) {
+    const float f = (float)x;
+    const f64 d = f64(f);
+    uint r = as_type<uint>(f);
+    if (d == x || (r & 0x7fffffffu) >= 0x7f800000u) return f;
+    if (fabs(d) > fabs(x)) r -= 1;
+    return as_type<float>(r | 1u);
+}
+}
+inline half __double2half(f64 x) { return half(c2m::odd(x)); }
+inline f64 __half2double(half x) { return f64(float(x)); }
+inline bfloat __double2bfloat16(f64 x) { return bfloat(c2m::odd(x)); }
 namespace std {
 using ::abs; using ::acos; using ::acosh; using ::asin; using ::asinh; using ::atan; using ::atan2; using ::atanh; using ::cbrt; using ::ceil; using ::copysign; using ::cos; using ::cosh; using ::erf; using ::erfc; using ::exp; using ::exp2; using ::expm1; using ::fabs; using ::fdim; using ::floor; using ::fma; using ::fmax; using ::fmin; using ::fmod; using ::hypot; using ::isfinite; using ::isinf; using ::isnan; using ::ldexp; using ::lgamma; using ::llrint; using ::llround; using ::log; using ::log10; using ::log1p; using ::log2; using ::lrint; using ::lround; using ::max; using ::min; using ::modf; using ::nearbyint; using ::nextafter; using ::pow; using ::remainder; using ::rint; using ::round; using ::signbit; using ::sin; using ::sinh; using ::sqrt; using ::tan; using ::tanh; using ::tgamma; using ::trunc;
 }

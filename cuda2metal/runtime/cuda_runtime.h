@@ -342,6 +342,19 @@ template <class T> __host__ inline struct cudaChannelFormatDesc cudaCreateChanne
 /* ------------------------------------------------------------------ what generated host code calls */
 #ifndef C2M_PARSE
 namespace c2m {
+/* double to float with the last bit set if anything was lost: rounding that to half or bfloat16 gives what rounding once would */
+inline float odd(double x) {
+    float f = (float)x;
+    unsigned r;
+    memcpy(&r, &f, 4);
+    if ((double)f == x || (r & 0x7fffffffu) >= 0x7f800000u) return f;
+    if (__builtin_fabs((double)f) > __builtin_fabs(x)) r -= 1;
+    r |= 1u;
+    memcpy(&f, &r, 4);
+    return f;
+}
+}
+namespace c2m {
 
 /* grid, block, dynamic shared memory, stream: the contents of <<< >>> */
 struct launch {

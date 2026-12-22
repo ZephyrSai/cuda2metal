@@ -10,7 +10,7 @@ struct __half {
     __host__ __device__ __half& operator+=(__half); __host__ __device__ __half& operator-=(__half); __host__ __device__ __half& operator*=(__half); __host__ __device__ __half& operator/=(__half);
 #else
     __half(float f) { const __fp16 h = f; memcpy(&__x, &h, 2); }
-    __half(double f) : __half((float)f) {}
+    __half(double f) : __half(c2m::odd(f)) {}
     __half(int f) : __half((float)f) {}
     __half(unsigned f) : __half((float)f) {}
     operator float() const { __fp16 h; memcpy(&h, &__x, 2); return h; }

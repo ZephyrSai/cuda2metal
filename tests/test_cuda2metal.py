@@ -185,6 +185,13 @@ class Checker(unittest.TestCase):
     def test_algorithms_on_the_cpu(self):
         self.cpu("algorithms")
 
+    def test_the_branch_of_the_gpu_on_the_cpu(self):
+        self.cpu("two_halves")
+
+    def test_functions_and_kernels_as_values_on_the_cpu(self):
+        self.cpu("function_values")
+        self.cpu("kernel_pointers")
+
     def test_libraries_on_the_cpu(self):
         self.cpu("libraries")
 
@@ -350,6 +357,7 @@ SAMPLES = {
     "C2M009": "__device__ float2 operator+(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); } __global__ void k(float2* a) { a[0] = a[1] + a[2]; }",
     "C2M010": "__global__ void k(int* a) { a[0] = a[1] * 0.5; }",
     "C2M012": "struct S { int* p; }; __device__ int f(S s) { return *s.p; } __global__ void k(int* a) { int l = 1; S s{a}, t{&l}; a[0] = f(s) + f(t); }",
+    "C2M013": "__device__ int f(int x) { return x; } __device__ int g(int x) { return -x; } __global__ void k(int* a) { int (*p)(int) = a[0] ? f : g; a[1] = p(2); }",
     "C2M101": "__global__ void k(int* a) { if (a[0]) goto end; a[1] = 1; end: a[2] = 1; }",
     "C2M011": "__global__ void k(int* a, int n) { if ((int)threadIdx.x >= n) return; a[threadIdx.x] = 1; __syncthreads(); a[threadIdx.x] = 2; }",
     "C2M102": "struct A { __device__ virtual int f() { return 1; } }; __global__ void k(A* b, int* o) { o[0] = b->f(); }",
@@ -367,7 +375,7 @@ SAMPLES = {
     "C2M116": "__global__ void k(unsigned long long* a) { atomicCAS(a, 1ull, 2ull); }",
     "C2M117": "__global__ void k(double* a) { atomicAdd(a, 1.0); }",
     "C2M118": "__device__ int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } __global__ void k(int* a) { a[0] = fib(a[0]); }",
-    "C2M119": "__device__ int f(int x) { return x; } __device__ int g(int x) { return -x; } __global__ void k(int* a) { int (*p)(int) = a[0] ? f : g; a[1] = p(2); }",
+    "C2M119": "__device__ int f(int x) { return x + threadIdx.x; } __device__ int g(int x) { return -x; } __global__ void k(int* a) { int (*p)(int) = a[0] ? f : g; a[1] = p(2); }",
     "C2M201": "#include <cusparse.h>\n__global__ void k(int* a) { a[0] = 1; }",
     "C2M202": "__global__ void k(int* a) { a[0] = 1; } void f() { cudaImportExternalMemory(0, 0); }",
     "C2M203": "__global__ void k(int* a) { a[0] = undeclared; }",
@@ -449,6 +457,48 @@ class Messages(unittest.TestCase):
         self.assertEqual(p.diags.items, [])
 
 
+    def blocking(self, code):
+        p, _, _ = translate(code)
+        return [(c, line - HEAD.count("\n"), detail) for c, (_f, line), detail, _k in p.diags.blocking]
+
+    def test_wide_integers(self):
+        """Metal's compiler accepts __int128, but making a pipeline that multiplies or divides one crashes the driver's compiler"""
+        found = self.blocking("""__global__ void k(unsigned long long* a) {
+    unsigned __int128 p = a[0];
+    p += a[1];
+    a[2] = (unsigned long long)(p >> 64);
+    p = p * a[3];
+    p %= 7;
+}""")
+        self.assertEqual([(c, line) for c, line, _d in found], [("C2M112", 5), ("C2M112", 6)])
+        self.assertIn("__int128", found[0][2])
+
+    def test_functions_the_kit_does_not_have(self):
+        found = self.blocking("""void f(int);
+__global__ void k(float* a, cudaTextureObject_t t) {
+    a[0] = tex2DGather<float>(t, 1, 2);
+    a[1] = __cosf_magic(a[2]);
+}
+void go() {
+    cudaFooBar(3);
+}""")
+        self.assertEqual(sorted((c, line) for c, line, _d in found), [("C2M112", 3), ("C2M112", 4), ("C2M202", 7)])
+        self.assertIn("tex2DGather", found[0][2] + found[1][2])
+
+    def test_a_source_error_names_its_line(self):
+        self.assertEqual([(c, line) for c, line, _d in self.blocking("\n\n__global__ void k(int* a) {\n    a[0] = missing;\n}")], [("C2M203", 4)])
+
+    def test_wide_tiles(self):
+        found = self.blocking("""#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+__global__ void k(int* a) {
+    auto block = cg::this_thread_block();
+    auto tile = cg::tiled_partition<64>(block);
+    a[0] = tile.thread_rank();
+}""")
+        self.assertEqual([(c, line) for c, line, _d in found], [("C2M112", 5)])
+        self.assertIn("64", found[0][2])
+
     def test_kit_headers(self):
         """what goes wrong inside the kit's own headers is reported on the program's line, and remarks about them are not made"""
         p, _, _ = translate("""#include <cuda/atomic>
@@ -466,6 +516,33 @@ __global__ void k(unsigned long long* a, short* b, double* d) {
 }""")
         self.assertEqual({(code, line - HEAD.count("\n")) for code, (_f, line), _d, _k in p.diags.blocking}, {("C2M104", 5), ("C2M116", 8), ("C2M112", 10)})
         self.assertFalse([w for _c, w, _d, _k in p.diags.items if "/runtime/" in w[0]])
+
+
+class Declared(unittest.TestCase):
+    """what the translator lets a kernel call has to exist in Metal, or be reported"""
+
+    @unittest.skipUnless(METAL, "needs the Metal compiler")
+    def test_every_declared_function_exists_in_metal(self):
+        from cuda2metal import analyze, clang
+        runtime = os.path.join(analyze.HERE, "runtime")
+        names = set()
+
+        def walk(c):
+            for k in c.kids:
+                if k.kind in ("LinkageSpec", "UnexposedDecl"):
+                    walk(k)
+                elif k.kind in ("FunctionDecl", "FunctionTemplate") and (k.start[0] or "").startswith(runtime) and "attribute(device)" in k.attrs and not k.name.startswith("operator"):
+                    names.add(k.name.split("<")[0])
+        with tempfile.TemporaryDirectory() as t:
+            write(t + "/t.cu", HEAD + "".join("#include <%s>\n" % h for h in ("cooperative_groups.h", "cuda_fp16.h", "cuda_bf16.h", "cuComplex.h", "curand_kernel.h")))
+            walk(clang.parse(os.path.realpath(t + "/t.cu"), analyze.PARSE_ARGS + ["-std=c++17"])[0])
+            self.assertGreater(len(names), 500)
+            text = '#define C2M_USES_HALF\n#include "cuda2metal_device.h"\n#include "cuda2metal_double.h"\nnamespace declared {\n'
+            order = sorted(names)
+            write(t + "/t.metal", text + "\n".join("using ::%s;" % n for n in order) + "\n}\n")
+            log = subprocess.run(["xcrun", "metal", "-std=metal3.2", "-ferror-limit=0", "-fsyntax-only", "-I", runtime, t + "/t.metal"], capture_output=True, text=True).stderr
+        missing = {n for n in names if re.search(r"error: no member named '%s'" % re.escape(n), log)}
+        self.assertEqual(missing - {n.split(":")[0] for n in analyze.NO_METAL}, set(), log[-3000:] if "fatal" in log else "")
 
 
 def message_test(code, text):
