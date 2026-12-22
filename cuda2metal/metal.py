@@ -268,6 +268,12 @@ class MetalUnit(Unit):
                     self._need_words(c.parent.type.canonical.spelling)
         for loc, c in self.globals.items():
             self._need_words(c.type.canonical.spelling)
+        for lam in self.lambdas.values():
+            for _name, field in lam.captured.values():
+                self._need_words(field.type.canonical.spelling)
+            for _name, _value, ty in lam.params:
+                if ty is not None:
+                    self._need_words(ty.canonical.spelling)
 
     def _need_body(self, c):
         for x in c.walk():
@@ -292,6 +298,9 @@ class MetalUnit(Unit):
             if p.is_pointer:
                 return "%s %s*" % (self.type_text(p, spaces[1:]), sp)
             return "%s %s*" % (sp, self.type_text(p))
+        lam = self.lambda_of(t)
+        if lam:
+            return lam.name
         s = t.spelling
         s = re.sub(r"\(anonymous namespace\)::", "", s)
         return self.retoken(s).strip()
@@ -389,11 +398,71 @@ class MetalUnit(Unit):
     def kernel_of(self, v):
         return v.fn.name if v.fn.kernel else None
 
-    def signature_edits(self, v, cursor):
-        """spaces, hidden parameters, `this` qualifier and new name for one declaration of a function"""
+    def lambda_name(self, lam):
+        args = [value if ty is None else self.host_type(ty) for _name, value, ty in lam.params]
+        return variant_name("lambda_%d" % lam.number, args)
+
+    def host_type(self, t):
+        """as the host's compiler spells it, for the names of template instantiations"""
+        lam = self.lambda_of(t)
+        return self.lambda_name(lam) if lam else t.canonical.spelling
+
+    def lambda_text(self, lam):
+        """a lambda handed to a kernel, as a struct with the captured variables in it"""
+        f, s, line = lam.expr.start
+        src = self.src(f)
+        out = ["struct %s {" % lam.name]
+        for name, value, ty in lam.params:
+            out.append("    typedef %s %s;" % (self.type_text(ty), name) if ty is not None else "    static constexpr constant auto %s = %s;" % (name, value))
+        for name, field in lam.captured.values():
+            t, dims = field.type.canonical, ""
+            while t.is_array:
+                dims += "[%d]" % t.array_size
+                t = t.element.canonical
+            out.append("    %s %s%s;" % (re.sub(r"^const ", "", self.type_text(t)) if not t.is_pointer else self.type_text(t), self.safe(name), dims))
+        intro = src.match(src.next(s, "[").start)
+        body = lam.expr.kids[-1]
+        fn = next((x for x in self.functions.values() if x.variants and any(i.parent.usr == lam.closure.usr for i in x.instances)), None)
+        for v in fn.variants.values() if fn else ():
+            for c in v.samples:
+                if c.parent.usr != lam.closure.usr:
+                    continue
+                e = Edits().merged(v.edits)
+                self.call_edits(v, e)
+                self.literal_edits(v, e)
+                fl = self.editor(v, c)
+                fl.header_params(c)
+                paren = next((t for t in src.between(intro, body.start[1]) if t.text == "("), None)
+                params = ""
+                if paren:
+                    for p in c.args:            # (auto i): each call has its own type
+                        for t in src.between(p.start[1], p.location[1] if p.name else p.end[1]):
+                            if t.text == "auto":
+                                fl.edits.replace(t.start, t.end, self.type_text(strip(p.type)))
+                    params = self.render(f, paren.end, src.match(paren.start) - 1, fl.edits)
+                hidden = ", ".join(self.hidden_param(h) for h in self.hidden_sorted(v))
+                ret = self.with_names(self.type_text(c.result, v.ret), key_in(v.ret))
+                constants = "".join(" const %s %s = %s;" % (self.type_text(t).replace("const ", ""), n, self.constant(t, x)) for n, (t, x) in sorted(v.constants.items()))
+                out.append("    %s operator()(%s)%s%s {%s%s" % (ret, ", ".join(x for x in (hidden, params) if x), " const" if c.is_const_method else "", " " + v.this if v.this not in (None, "thread") else "",
+                                                               constants, self.render(f, body.start[1] + 1, body.end[1], e)))
+        out = list(dict.fromkeys(out))
+        return "// the lambda in %s, line %d\n%s\n};" % (os.path.basename(f), self.src(f).line(s), "\n".join(out))
+
+    def constant(self, t, value):
+        if strip(t).spelling.endswith("double"):
+            return "F64(%r, 0x%016xul)" % (float(value), struct.unpack("<Q", struct.pack("<d", value))[0])
+        return "%rf" % value if isinstance(value, float) else str(value)
+
+    def editor(self, v, cursor):
+        """writes memory spaces into declarations, outside the analysis"""
         fl = Flow.__new__(Flow)
         fl.unit, fl.fn, fl.variant, fl.cursor = self, v.fn, v, cursor
         fl.edits, fl.in_macro = Edits(), []
+        return fl
+
+    def signature_edits(self, v, cursor):
+        """spaces, hidden parameters, `this` qualifier and new name for one declaration of a function"""
+        fl = self.editor(v, cursor)
         real = v.fn.item
         fl.fn = v.fn
         saved, v.fn.item = v.fn.item, None
@@ -625,15 +694,21 @@ class MetalUnit(Unit):
         v.info = info
         v.names = []
         for s in v.samples:
-            if any(a and "lambda" in a for a in s.template_args):
-                self.diags.add("C2M115", self.where(f, c.start[1]), v.fn.name, v.fn.name)
             if s.template.null:
                 v.names.append((name, []))
                 continue
-            args = [a for a in s.template_args]
+            types = s.template_types
+            args = [a if t is None else self.host_type(t) for a, t in zip(s.template_args, types)]
             host = variant_name(name, args)
             margs = ", ".join(self.template_argument(c.template, i, a) for i, a in enumerate(args))
-            out += "\ntemplate [[host_name(\"%s\")]] kernel decltype(%s<%s>) %s<%s>;" % (host, name, margs, name, margs)
+            line = "template [[host_name(\"%s\")]] kernel decltype(%s<%s>) %s<%s>;" % (host, name, margs, name, margs)
+            lams = [self.lambda_of(t) for t in types if t is not None and self.lambda_of(t)]
+            if any("(lambda at" in a for a in args if a) or any(lam.problem for lam in lams):
+                self.diags.add("C2M115", self.where(*lams[0].expr.start[:2]) if lams else self.where(f, c.start[1]), next((lam.problem for lam in lams if lam.problem), "it is part of another type"), v.fn.name)
+            elif lams:                          # after the lambda, which is further down than the kernel
+                self.with_lambdas.append((max([self.item_at(lam.expr.start[:2]) for lam in lams] + [v.fn.item], key=lambda i: i.key), line))
+            else:
+                out += "\n" + line
             v.names.append((host, args))
         return out
 
@@ -971,7 +1046,11 @@ class MetalUnit(Unit):
             if fn.variants and self.explicit(fn.cursor) and not fn.is_method:
                 special.setdefault(fn.cursor.template.location[:2], []).extend(fn.variants.values())
         self.name_kernels()
-        several = []
+        several, self.with_lambdas = [], []
+        for lam in self.lambdas.values():
+            lam.name = self.lambda_name(lam)
+            if not lam.problem:
+                pieces.append((self.item_at(lam.expr.start[:2]), "lambda", self.lambda_text(lam)))
         for it in self.items:
             if it.kind == "func":
                 for c in it.cursors:
@@ -1018,6 +1097,7 @@ class MetalUnit(Unit):
                 names = re.findall(r"\w+", t)
                 if names and (any(names[-1] in p[0].ns for p in pieces) or {"cooperative_groups", "cub"} & set(names)) and "std" not in names:
                     pieces.append((it, "using", self.render(it.file, it.start, it.end)))
+        pieces += [(it, "lambda", line) for it, line in self.with_lambdas]
         self._print_versions(several, pieces)
         for v in self.reached:
             for code, where, detail in v.diags:
@@ -1043,7 +1123,7 @@ class MetalUnit(Unit):
         pieces.sort(key=lambda p: p[0].key)
         out, ns, last_file = [], (), None
         for it, kind, text in pieces:
-            want = it.ns if kind != "macro" else ()
+            want = it.ns if kind not in ("macro", "lambda") else ()
             if kind == "kernel":                    # Metal has no kernels in unnamed namespaces
                 want = tuple(n for n in want if n)
             if want != ns:
@@ -1060,6 +1140,8 @@ class MetalUnit(Unit):
                 out.append("\n" + self.comment_before(it) + text.strip() + "\n")
             elif kind == "type":
                 out.append("\n" + self.comment_before(it) + text.strip() + "\n")
+            elif kind == "lambda":
+                out.append(("\n" if text.startswith("//") else "") + text + "\n")
             else:
                 out.append(text.strip() + "\n")
         if ns:

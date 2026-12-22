@@ -78,6 +78,8 @@ class Project:
             if u.kernels:
                 self.metal[stem] = text
                 self.uses_double |= u.uses_double
+            for lam in u.lambdas.values():
+                lam.pointers = pointer_fields(lam.expr.type)
             h = HostWriter(u)
             cpu = HostWriter(u, check=True)
             out = base + ".cpp" if ext == ".cu" else r
