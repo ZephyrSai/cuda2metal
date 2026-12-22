@@ -103,6 +103,8 @@ _API = {
     "clang_EvalResult_dispose": (None, [_P]),
     "clang_Cursor_isFunctionInlined": (_U, [_Cursor]),
     "clang_isInvalid": (_U, [_I]),
+    "clang_getNumOverloadedDecls": (_U, [_Cursor]),
+    "clang_getOverloadedDecl": (_Cursor, [_Cursor, _U]),
     "clang_getAllSkippedRanges": (C.POINTER(_RangeList), [_P]),
     "clang_getClangVersion": (_String, []),
 }
@@ -318,6 +320,11 @@ class Cursor:
     @property
     def parent(self):
         return Cursor(_lib.clang_getCursorSemanticParent(self.raw))
+
+    @property
+    def candidates(self):
+        """what the name in `using a::name` stands for"""
+        return [Cursor(_lib.clang_getOverloadedDecl(self.raw, i)) for i in range(_lib.clang_getNumOverloadedDecls(self.raw))]
 
     @property
     def template(self):

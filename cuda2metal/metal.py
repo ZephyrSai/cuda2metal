@@ -3,7 +3,7 @@ import os
 import re
 import struct
 
-from .analyze import (BUILTIN_VARS, FUNCS, HERE, OPERATORS, RECORDS, Flow, Unit, is_scalar, is_vector, levels_of, param_levels, record_of, strip)
+from .analyze import (BUILTIN_VARS, FUNCS, HERE, KIT, OPERATORS, RECORDS, Flow, Unit, is_scalar, is_vector, levels_of, param_levels, record_of, strip)
 from .lexer import Edits, Source, lex
 from .shapes import Key, key_in, spaces_in, suffix
 
@@ -1037,8 +1037,37 @@ class MetalUnit(Unit):
             if len(mine) > 1:
                 name = next(c.name.split("<")[0] for c in reversed(it.cursors) if c.kind in RECORDS or c.kind == "TypedefDecl")
                 self.diags.add("C2M012", self.where(it.file, it.start), ", ".join(name + x for x in sorted(mine)))
+        return done
+
+    def _print_usings(self, versions, pieces):
+        """`using a::name`, where the name is something that was printed"""
+        printed = {id(it) for it, _, _ in pieces}
+        for it in self.items:
+            if it.kind != "using" or it.cursors[0].kind != "UsingDeclaration":
+                continue
+            refs = [k for k in it.cursors[0].kids if k.kind == "OverloadedDeclRef"]
+            lines = []
+            for d in (refs[0].candidates if refs else []):
+                there = [self.item_at(c.location[:2]) for c in (d, d.definition) if not c.null and self.is_project(c.location[0])]
+                there = next((x for x in there if x is not None and id(x) in printed), None)
+                if there is None:
+                    continue
+                text = self.render(it.file, it.start, it.end).strip()
+                for x in sorted(x for i, x in versions if i == id(there)) or [""]:
+                    line = re.sub(r"\s*;$", x + ";", text)
+                    if line not in lines:
+                        lines.append(line)
+            if lines:
+                pieces.append((it, "using", "\n".join(lines)))
 
     def metal_source(self):
+        before = len(self.diags.items)
+        text = self._metal_source()
+        # remarks about the kit's own headers are of no use to anyone
+        self.diags.items[before:] = [d for d in self.diags.items[before:] if d in self.diags.blocking or not (d[1][0] or "").startswith(KIT)]
+        return text
+
+    def _metal_source(self):
         self.collect_needs()
         pieces = []
         special = {}
@@ -1098,7 +1127,7 @@ class MetalUnit(Unit):
                 if names and (any(names[-1] in p[0].ns for p in pieces) or {"cooperative_groups", "cub"} & set(names)) and "std" not in names:
                     pieces.append((it, "using", self.render(it.file, it.start, it.end)))
         pieces += [(it, "lambda", line) for it, line in self.with_lambdas]
-        self._print_versions(several, pieces)
+        self._print_usings(self._print_versions(several, pieces), pieces)
         for v in self.reached:
             for code, where, detail in v.diags:
                 self.diags.add(code, where, detail, v.fn.name if v.fn.kernel else None)

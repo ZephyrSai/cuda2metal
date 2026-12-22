@@ -89,12 +89,28 @@ C2M_RMW(atomicAdd, old + v) C2M_RMW(atomicSub, old - v) C2M_RMW(atomicMin, v < o
 C2M_RMW(atomicExch, ((void)old, v)) C2M_RMW(atomicInc, old >= v ? 0 : old + 1) C2M_RMW(atomicDec, old == 0 || old > v ? v : old - 1)
 #undef C2M_RMW
 template <class T> T atomicCAS(T* p, typename c2m::cpu::same<T>::type c, typename c2m::cpu::same<T>::type v) { __atomic_compare_exchange(p, &c, &v, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED); return c; }
-#define atomicAdd_system atomicAdd
 #define atomicAdd_block atomicAdd
+#define atomicAdd_system atomicAdd
+#define atomicSub_block atomicSub
+#define atomicSub_system atomicSub
+#define atomicExch_block atomicExch
 #define atomicExch_system atomicExch
-#define atomicCAS_system atomicCAS
-#define atomicMax_system atomicMax
+#define atomicMin_block atomicMin
 #define atomicMin_system atomicMin
+#define atomicMax_block atomicMax
+#define atomicMax_system atomicMax
+#define atomicAnd_block atomicAnd
+#define atomicAnd_system atomicAnd
+#define atomicOr_block atomicOr
+#define atomicOr_system atomicOr
+#define atomicXor_block atomicXor
+#define atomicXor_system atomicXor
+#define atomicInc_block atomicInc
+#define atomicInc_system atomicInc
+#define atomicDec_block atomicDec
+#define atomicDec_system atomicDec
+#define atomicCAS_block atomicCAS
+#define atomicCAS_system atomicCAS
 template <class T> T __nv_atomic_load_n(T* p, int) { T v; __atomic_load(p, &v, __ATOMIC_RELAXED); return v; }
 template <class T> void __nv_atomic_store_n(T* p, T v, int) { __atomic_store(p, &v, __ATOMIC_RELAXED); }
 #define __NV_ATOMIC_RELAXED 0

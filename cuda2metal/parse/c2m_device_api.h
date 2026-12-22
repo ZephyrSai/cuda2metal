@@ -8,12 +8,13 @@ extern __device__ const int warpSize;
 C2M_D void __syncthreads(); C2M_D void __syncwarp(unsigned = 0xffffffffu);
 C2M_D int __syncthreads_count(int); C2M_D int __syncthreads_and(int); C2M_D int __syncthreads_or(int);
 C2M_D void __threadfence(); C2M_D void __threadfence_block(); C2M_D void __threadfence_system();
-#define C2M_AT(N, T) C2M_D T N(T* p, T v); C2M_D T N(volatile T* p, T v);
+#define C2M_AT(N, T) C2M_D T N(T* p, T v); C2M_D T N(volatile T* p, T v); C2M_D T N##_block(T* p, T v); C2M_D T N##_block(volatile T* p, T v); C2M_D T N##_system(T* p, T v); C2M_D T N##_system(volatile T* p, T v);
+#define C2M_ATC(N, T) C2M_D T N(T* p, T c, T v); C2M_D T N(volatile T* p, T c, T v);
 #define C2M_ATI(T) C2M_AT(atomicAdd, T) C2M_AT(atomicSub, T) C2M_AT(atomicExch, T) C2M_AT(atomicMin, T) C2M_AT(atomicMax, T) C2M_AT(atomicAnd, T) C2M_AT(atomicOr, T) C2M_AT(atomicXor, T) \
-    C2M_D T atomicCAS(T* p, T c, T v); C2M_D T atomicCAS(volatile T* p, T c, T v); C2M_AT(atomicAdd_system, T) C2M_AT(atomicAdd_block, T) C2M_AT(atomicExch_system, T) C2M_D T atomicCAS_system(T* p, T c, T v);
-C2M_ATI(int) C2M_ATI(unsigned int) C2M_ATI(unsigned long long) C2M_ATI(long long) C2M_ATI(unsigned long) C2M_ATI(long)
+    C2M_ATC(atomicCAS, T) C2M_ATC(atomicCAS_block, T) C2M_ATC(atomicCAS_system, T)
+C2M_ATI(int) C2M_ATI(unsigned int) C2M_ATI(unsigned long long) C2M_ATI(long long) C2M_ATI(unsigned long) C2M_ATI(long) C2M_ATI(short) C2M_ATI(unsigned short)     /* 16 bits: declared to be refused with a clear message */
 C2M_AT(atomicAdd, float) C2M_AT(atomicAdd, double) C2M_AT(atomicSub, float) C2M_AT(atomicExch, float) C2M_AT(atomicMin, float) C2M_AT(atomicMax, float)
-C2M_AT(atomicMin, double) C2M_AT(atomicMax, double) C2M_AT(atomicInc, unsigned int) C2M_AT(atomicDec, unsigned int)
+C2M_AT(atomicMin, double) C2M_AT(atomicMax, double) C2M_AT(atomicInc, unsigned int) C2M_AT(atomicDec, unsigned int) C2M_ATC(atomicCAS, float)
 C2M_D unsigned short atomicCAS(unsigned short* p, unsigned short c, unsigned short v);
 C2M_DT T __shfl_sync(unsigned m, T v, int src, int w = 32); C2M_DT T __shfl_down_sync(unsigned m, T v, unsigned d, int w = 32);
 C2M_DT T __shfl_up_sync(unsigned m, T v, unsigned d, int w = 32); C2M_DT T __shfl_xor_sync(unsigned m, T v, unsigned x, int w = 32);
