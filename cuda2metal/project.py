@@ -21,6 +21,8 @@ def api_names():
     for h in ("cuda_runtime.h", "c2m_graph.h"):
         with open(os.path.join(HERE, "runtime", h)) as f:
             names |= set(re.findall(r"\bcuda[A-Z]\w*", f.read()))
+    with open(os.path.join(HERE, "runtime", "cuda.h")) as f:
+        names |= set(re.findall(r"\b(?:cu[A-Z]|CU[a-z]|CU_)\w*", f.read()))
     for h in ("cublas_v2.h", "cufft.h", "curand.h", "curand_kernel.h"):
         with open(os.path.join(HERE, "runtime", h)) as f:
             text = f.read()
@@ -50,6 +52,12 @@ class Project:
 
     def translate(self):
         known = api_names()
+        modules = by_name = False
+        for f in self.files:
+            with open(f, "rb") as src:
+                text = src.read()
+            modules |= b"cuModuleGet" in text
+            by_name |= b"cuModuleGetGlobal" in text
         for f in self.files:
             r = self.rel(f)
             base, ext = os.path.splitext(r)
@@ -61,7 +69,7 @@ class Project:
                     self.host[r] = src.read()
                 self.sources.append(r)
                 continue
-            u = MetalUnit(f, self.args, self.diags, stem)
+            u = MetalUnit(f, self.args, self.diags, stem, by_name)
             self.units.append(u)
             library = False
             for e in u.errors:
@@ -81,8 +89,8 @@ class Project:
                 self.uses_double |= u.uses_double
             for lam in u.lambdas.values():
                 lam.pointers = pointer_fields(lam.expr.type)
-            h = HostWriter(u)
-            cpu = HostWriter(u, check=True)
+            h = HostWriter(u, modules=modules)
+            cpu = HostWriter(u, check=True, modules=modules)
             out = base + ".cpp" if ext == ".cu" else r
             if ext == ".cu" and any(self.rel(g) == out for g in self.files):
                 out = base + ".cu.cpp"
@@ -117,9 +125,10 @@ class Project:
     def _host_scan(self, u, path, known):
         src = u.src(path)
         defined = None
+        driver = any(re.search(r"#\s*include\s*[<\"]cuda\.h", u.src(p).text) for p in u.files)
         for t in src.tokens:
             library = t.kind == "ident" and re.match(r"(cublas|cufft|curand)[A-Z_]|(CUBLAS|CUFFT|CURAND)_", t.text)
-            if t.kind == "ident" and (library or re.match(r"cuda[A-Z]", t.text)) and t.text not in known:
+            if t.kind == "ident" and (library or re.match(r"cuda[A-Z]", t.text) or (driver and re.match(r"cu[A-Z]|CU[a-z]|CU_", t.text))) and t.text not in known:
                 if defined is None:
                     defined = " ".join(u.src(p).text for p in u.files)
                 if re.search(r"(?:#\s*define\s+|\b(?:void|int|bool|auto|double|float|struct|class|enum|cudaError_t|using|typename|size_t)[\s*&]+)%s\b" % t.text, defined) or re.search(r"\b%s\s*(?:=[^=]|;|,)" % t.text, defined):

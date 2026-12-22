@@ -53,8 +53,9 @@ def value_layout(t, base=0, out=None):
 
 
 class HostWriter:
-    def __init__(self, unit, check=False):
+    def __init__(self, unit, check=False, modules=False):
         self.unit = unit
+        self.modules = modules              # does the program look up kernels by name?
         self.check = check                  # also keep the kernels as CPU code and compare the two
         self.edits = {}
         for it in unit.items:
@@ -330,4 +331,18 @@ class HostWriter:
         out = e.apply(src.text, 0, len(src.text)) if e else src.text
         if file == self.unit.path and file.endswith(".cu") and not any(re.search(r"#\s*include\s*[<\"]cuda(_runtime(_api)?)?\.h", self.unit.src(f).text) for f in self.unit._project):
             out = "#include <cuda_runtime.h>\n" + out      # nvcc includes it by itself
+        if self.modules and file == self.unit.path:
+            items = [(k, k.mangled) for k in self.unit.kernels if k.kind == "FunctionDecl"] + sorted({(g, g.name) for fn in self.unit.functions.values() for v in fn.variants.values() for g in getattr(v, "symbols", [])}, key=lambda x: x[1])
+            if items:
+                out = out.rstrip("\n") + "\n\n/* for cuModuleGetFunction and cuModuleGetGlobal */\nstatic const c2m::module_item c2m_items[] = {\n%s};\n" % "".join(
+                    "    {\"%s\", \"%s\", %s},\n" % (self.unit.stem, name, self._qualified(c)) for c, name in items)
         return out.encode("latin-1", "replace")
+
+    @staticmethod
+    def _qualified(c):
+        names = [c.name.split("<")[0]]
+        up = c.parent
+        while not up.null and up.kind == "Namespace":
+            names.insert(0, up.name) if up.name else None
+            up = up.parent
+        return "::".join(names)

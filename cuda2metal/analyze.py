@@ -170,9 +170,10 @@ class Lambda:
 
 
 class Unit:
-    def __init__(self, path, args, diags):
+    def __init__(self, path, args, diags, by_name=False):
         self.path = os.path.realpath(path)
         self.diags = diags
+        self.by_name = by_name              # does the program look up variables with cuModuleGetGlobal?
         self.strict = "--strict-double" in args
         self.guard = "--guard" in args      # count loop steps, so that no kernel can run forever
         self._barriers = {}
@@ -1296,7 +1297,7 @@ class Flow:
             return ("threadgroup", ["device"] * n + shape)
         if "attribute(constant)" in attrs:
             d = r.definition if not r.definition.null else r
-            fixed = d.name not in self.unit.written and self.unit_has_init(d)
+            fixed = d.name not in self.unit.written and not self.unit.by_name and self.unit_has_init(d)
             if not fixed:
                 self._hidden(("global", loc), r)
             return ("constant", ["device"] * n + shape)

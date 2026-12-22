@@ -82,5 +82,18 @@ template <class... A> auto entry(void (&f)(const launch&, A...)) -> void (&)(con
 }
 /* while a stream is captured its launches become steps of a graph; `again` does the same launch in another stream */
 bool captured(const launch& at, std::function<void(const launch&)> again);
+/* n values of 1, 2 or 4 bytes, in a stream */
+cudaError_t set_elements(void* p, unsigned value, unsigned size, size_t n, cudaStream_t stream);
+
+/* for programs that load modules: each kernel and file-scope variable, under the name of its .cu file and its own name */
+struct module_item {
+    template <class... A> module_item(const char* module, const char* name, void (&f)(const launch&, A...)) { add(module, name, (const void*)&entry(f), 0); }
+    template <class T, class = typename std::enable_if<!std::is_function<T>::value>::type> module_item(const char* module, const char* name, T& v) { add(module, name, (const void*)&v, sizeof(T)); }
+    static const void* find(const char* module, const char* name, size_t* size);
+private:
+    void add(const char* module, const char* name, const void* p, size_t size);
+};
+/* the module that "path/name.ptx" (or .cubin, .fatbin) was made from; null if name.cu is not part of the program */
+const char* module(const char* file);
 }
 #endif
