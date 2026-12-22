@@ -292,73 +292,6 @@ inline uint __activemask() { return c2m::active(); }
 template <class T> inline uint __match_any_sync(uint mask, T v) { return c2m::match_any(v) & mask; }
 template <class T> inline uint __match_all_sync(uint mask, T v, thread int* same) { const uint m = mask & c2m::active(); *same = (c2m::match_any(v) & m) == m; return *same ? m : 0; }
 
-/* ------------------------------------------------------------------ cooperative groups, up to one block */
-namespace cooperative_groups {
-struct thread_block {
-    uint3 at, dims;
-    uint lane;
-    void sync() const { __syncthreads(); }
-    uint size() const { return dims.x * dims.y * dims.z; }
-    uint num_threads() const { return size(); }
-    uint thread_rank() const { return at.x + dims.x * (at.y + dims.y * at.z); }
-    uint3 thread_index() const { return at; }
-    uint3 dim_threads() const { return dims; }
-    uint3 group_dim() const { return dims; }
-};
-inline thread_block this_thread_block(uint3 threadIdx, uint3 blockDim, uint simdLane) { return {threadIdx, blockDim, simdLane}; }
-struct grid_group {
-    uint3 at, block, dims, grid;
-    ulong size() const { return (ulong)dims.x * dims.y * dims.z * grid.x * grid.y * grid.z; }
-    ulong num_threads() const { return size(); }
-    ulong thread_rank() const { return (ulong)(block.x + grid.x * (block.y + grid.y * block.z)) * dims.x * dims.y * dims.z + at.x + dims.x * (at.y + dims.y * at.z); }
-};
-inline grid_group this_grid(uint3 threadIdx, uint3 blockIdx, uint3 blockDim, uint3 gridDim) { return {threadIdx, blockIdx, blockDim, gridDim}; }
-/* N lanes of one warp, N up to 32 */
-template <uint N> struct thread_block_tile {
-    uint lane;
-    void sync() const { __syncwarp(); }
-    uint size() const { return N; }
-    uint num_threads() const { return N; }
-    uint thread_rank() const { return lane & (N - 1); }
-    uint first() const { return lane & ~(N - 1); }
-    uint meta_group_size() const { return 32 / N; }       /* within one warp */
-    uint members() const { return (N == 32 ? ~0u : (1u << (N & 31)) - 1) << first(); }
-    template <class T> T shfl(T v, uint src) const { return c2m::shfl(lane, v, src, N); }
-    template <class T> T shfl_down(T v, uint d) const { return c2m::shfl_down(lane, v, d, N); }
-    template <class T> T shfl_up(T v, uint d) const { return c2m::shfl_up(lane, v, d, N); }
-    template <class T> T shfl_xor(T v, uint x) const { return c2m::shfl_xor(lane, v, x, N); }
-    uint ballot(bool p) const { return (c2m::lanes(p) & members()) >> first(); }
-    int any(bool p) const { return (c2m::lanes(p) & members()) != 0; }
-    int all(bool p) const { const uint m = members() & c2m::active(); return (c2m::lanes(p) & m) == m; }
-};
-template <uint N> inline thread_block_tile<N> tiled_partition(thread_block g) { static_assert(N <= 32 && (N & (N - 1)) == 0, "tiles wider than a warp are not supported"); return {g.lane}; }
-/* the lanes that reach this point together */
-struct coalesced_group {
-    uint lane, members;
-    void sync() const { __syncwarp(); }
-    uint size() const { return popcount(members); }
-    uint num_threads() const { return size(); }
-    uint thread_rank() const { return popcount(members & ((1u << lane) - 1)); }
-    int any(bool p) const { return (c2m::lanes(p) & members) != 0; }
-    int all(bool p) const { return (c2m::lanes(p) & members) == members; }
-};
-inline coalesced_group coalesced_threads(uint simdLane) { return {simdLane, c2m::active()}; }
-inline void sync(thread_block g) { g.sync(); }
-template <uint N> inline void sync(thread_block_tile<N> g) { g.sync(); }
-template <uint N, class T> inline T broadcast(thread_block_tile<N> g, T v, uint root) { return g.shfl(v, root); }
-template <class T> struct plus { T operator()(T a, T b) const { return a + b; } };
-template <class T> struct multiplies { T operator()(T a, T b) const { return a * b; } };
-template <class T> struct less { T operator()(T a, T b) const { return b < a ? b : a; } };
-template <class T> struct greater { T operator()(T a, T b) const { return a < b ? b : a; } };
-template <class T> struct bit_and { T operator()(T a, T b) const { return a & b; } };
-template <class T> struct bit_or { T operator()(T a, T b) const { return a | b; } };
-template <class T> struct bit_xor { T operator()(T a, T b) const { return a ^ b; } };
-template <uint N, class T, class Op> inline T reduce(thread_block_tile<N> g, T v, Op op) { for (uint d = N / 2; d; d >>= 1) v = op(v, g.shfl_xor(v, d)); return v; }
-template <uint N, class T, class Op> inline T inclusive_scan(thread_block_tile<N> g, T v, Op op) { for (uint d = 1; d < N; d <<= 1) { const T left = g.shfl_up(v, d); if (g.thread_rank() >= d) v = op(left, v); } return v; }
-template <uint N, class T, class Op> inline T exclusive_scan(thread_block_tile<N> g, T v, Op op, T start) { const T all = inclusive_scan(g, v, op), left = g.shfl_up(all, 1); return g.thread_rank() ? op(start, left) : start; }
-template <uint N, class T, class Op> inline T exclusive_scan(thread_block_tile<N> g, T v, Op op) { return exclusive_scan(g, v, op, T(0)); }
-}
-
 /* ------------------------------------------------------------------ CUB, the functions used inside kernels */
 namespace cub {
 enum BlockReduceAlgorithm { BLOCK_REDUCE_RAKING, BLOCK_REDUCE_RAKING_COMMUTATIVE_ONLY, BLOCK_REDUCE_WARP_REDUCTIONS };
@@ -472,6 +405,7 @@ C2M_LDG(device) C2M_LDG(constant) C2M_LDG(threadgroup)
 #undef C2M_LDG
 
 #include "c2m_intrinsics.h"
+#include "c2m_groups.h"
 
 /* ------------------------------------------------------------------ float math */
 #define C2M_F1(N, E) inline float N(float x) { return E; }
@@ -658,6 +592,11 @@ inline float logbf(float x) { return x == 0.0f ? -INFINITY : isfinite(x) ? (floa
 inline long llrintf(float x) { return (long)rint(x); }
 inline long llroundf(float x) { return (long)round(x); }
 inline float scalblnf(float x, long n) { return ldexp(x, (int)clamp(n, -400l, 400l)); }
+inline float remainder(float x, float y) { return remainderf(x, y); }
+inline long lround(float x) { return (long)round(x); }
+inline long lrint(float x) { return (long)rint(x); }
+inline long llround(float x) { return (long)round(x); }
+inline long llrint(float x) { return (long)rint(x); }
 inline float __fabsf(float x) { return fabs(x); }
 inline float tgamma(float x) { return tgammaf(x); }
 inline float lgamma(float x) { return lgammaf(x); }
@@ -773,17 +712,49 @@ inline float2 cuCdivf(float2 a, float2 b) {
 inline float cuCabsf(float2 a) { return hypotf(a.x, a.y); }
 
 /* ------------------------------------------------------------------ std:: names used in device code */
+struct f64;                                   /* double, in cuda2metal_double.h */
 namespace std {
-using metal::abs; using metal::atan2; using metal::ceil; using metal::cos; using metal::exp; using metal::fabs; using metal::floor; using metal::fmod;
-using metal::isfinite; using metal::isinf; using metal::isnan; using metal::log; using metal::max; using metal::min; using metal::pow; using metal::round;
-using metal::sin; using metal::sqrt; using metal::tan; using metal::tanh; using metal::is_same; using metal::is_same_v; using metal::conditional_t;
-using metal::enable_if_t; using metal::is_integral; using metal::is_floating_point; using metal::integral_constant; using metal::true_type; using metal::false_type;
-using metal::numeric_limits; using metal::conditional; using metal::enable_if; using metal::remove_reference; using metal::remove_cv; using metal::is_pointer; using metal::is_signed; using metal::is_unsigned; using metal::make_unsigned;
-using ::uint8_t; using ::uint16_t; using ::uint32_t; using ::uint64_t; using ::int8_t; using ::int16_t; using ::int32_t; using ::int64_t; using ::size_t; using metal::declval; using metal::remove_reference_t;
+using metal::abs; using metal::acos; using metal::acosh; using metal::asin; using metal::asinh; using metal::atan; using metal::atan2; using metal::atanh; using metal::ceil; using metal::copysign; using metal::cos;
+using metal::cosh; using metal::exp; using metal::exp2; using metal::fabs; using metal::fdim; using metal::floor; using metal::fma; using metal::fmax; using metal::fmin; using metal::fmod; using metal::isfinite;
+using metal::isinf; using metal::isnan; using metal::isnormal; using metal::ldexp; using metal::log; using metal::log10; using metal::log2; using metal::max; using metal::min; using metal::pow; using metal::rint;
+using metal::round; using metal::signbit; using metal::sin; using metal::sinh; using metal::sqrt; using metal::tan; using metal::tanh; using metal::trunc; using metal::clamp;
+using ::cbrt; using ::hypot; using ::erf; using ::erfc; using ::expm1; using ::log1p; using ::nearbyint; using ::remainder; using ::tgamma; using ::lgamma; using ::nextafter; using ::lround; using ::lrint;
+using ::uint8_t; using ::uint16_t; using ::uint32_t; using ::uint64_t; using ::int8_t; using ::int16_t; using ::int32_t; using ::int64_t; using ::size_t; using ::ptrdiff_t;
+using metal::is_same; using metal::is_same_v; using metal::remove_cv; using metal::remove_cv_t; using metal::remove_const; using metal::remove_const_t; using metal::remove_volatile; using metal::remove_volatile_t;
+using metal::remove_reference; using metal::remove_reference_t; using metal::remove_pointer; using metal::remove_pointer_t; using metal::conditional; using metal::conditional_t; using metal::enable_if; using metal::enable_if_t;
+using metal::is_integral; using metal::is_integral_v; using metal::is_unsigned; using metal::is_unsigned_v; using metal::is_pointer; using metal::is_pointer_v; using metal::is_const; using metal::is_const_v;
+using metal::is_class; using metal::is_class_v; using metal::is_enum; using metal::is_enum_v; using metal::is_convertible; using metal::is_convertible_v; using metal::make_signed; using metal::make_signed_t;
+using metal::make_unsigned; using metal::make_unsigned_t; using metal::underlying_type; using metal::underlying_type_t; using metal::integral_constant; using metal::bool_constant; using metal::true_type; using metal::false_type;
+using metal::numeric_limits; using metal::conjunction; using metal::conjunction_v; using metal::disjunction; using metal::disjunction_v; using metal::declval; using metal::move;
+/* Metal does not know that f64 is a number, and lacks these */
+#define C2M_TRAIT(N, ...) template <class T> struct N { static constexpr constant bool value = (__VA_ARGS__); }; template <class T> constexpr constant bool N##_v = (__VA_ARGS__);
+C2M_TRAIT(is_floating_point, metal::is_floating_point_v<T> || is_same_v<remove_cv_t<T>, f64>) C2M_TRAIT(is_arithmetic, metal::is_arithmetic_v<T> || is_same_v<remove_cv_t<T>, f64>)
+C2M_TRAIT(is_scalar, metal::is_scalar_v<T> || is_same_v<remove_cv_t<T>, f64>) C2M_TRAIT(is_signed, metal::is_signed_v<T> || is_same_v<remove_cv_t<T>, f64>) C2M_TRAIT(is_void, is_same_v<remove_cv_t<T>, void>)
+C2M_TRAIT(is_trivially_copyable, __is_trivially_copyable(T)) C2M_TRAIT(is_empty, __is_empty(T)) C2M_TRAIT(negation, !bool(T::value)) C2M_TRAIT(is_fundamental, is_arithmetic_v<T> || is_void_v<T>)
+#undef C2M_TRAIT
+template <class T> struct decay { typedef remove_cv_t<remove_reference_t<T> > type; }; template <class T> using decay_t = typename decay<T>::type;
+template <class...> struct common_type {};
+template <class T> struct common_type<T> { typedef decay_t<T> type; };
+template <class T, class U> struct common_type<T, U> { typedef decay_t<decltype(true ? declval<decay_t<T> >() : declval<decay_t<U> >())> type; };
+template <class T, class U, class V, class... R> struct common_type<T, U, V, R...> { typedef typename common_type<typename common_type<T, U>::type, V, R...>::type type; };
+template <class... T> using common_type_t = typename common_type<T...>::type;
+template <class...> using void_t = void;
+/* function objects, with a type or without */
+#define C2M_BINARY(N, E) template <class T = void> struct N { constexpr auto operator()(T a, T b) const { return E; } }; template <> struct N<void> { template <class A, class B> constexpr auto operator()(A a, B b) const { return E; } };
+C2M_BINARY(plus, a + b) C2M_BINARY(minus, a - b) C2M_BINARY(multiplies, a * b) C2M_BINARY(divides, a / b) C2M_BINARY(modulus, a % b) C2M_BINARY(less, a < b) C2M_BINARY(greater, a > b) C2M_BINARY(less_equal, a <= b)
+C2M_BINARY(greater_equal, a >= b) C2M_BINARY(equal_to, a == b) C2M_BINARY(not_equal_to, a != b) C2M_BINARY(logical_and, a && b) C2M_BINARY(logical_or, a || b) C2M_BINARY(bit_and, a & b) C2M_BINARY(bit_or, a | b) C2M_BINARY(bit_xor, a ^ b)
+#undef C2M_BINARY
+template <class T = void> struct negate { constexpr T operator()(T a) const { return -a; } }; template <> struct negate<void> { template <class A> constexpr A operator()(A a) const { return -a; } };
+template <class T = void> struct logical_not { constexpr bool operator()(T a) const { return !a; } }; template <> struct logical_not<void> { template <class A> constexpr bool operator()(A a) const { return !a; } };
 #define C2M_SWAP(A, B) template <class T> inline void swap(A T& a, B T& b) { const T t = a; a = b; b = t; }
 C2M_SWAP(thread, thread) C2M_SWAP(device, device) C2M_SWAP(threadgroup, threadgroup) C2M_SWAP(device, thread) C2M_SWAP(thread, device)
 #undef C2M_SWAP
 }
+/* cuda::std: what is not here comes from the kit's cuda/std headers, translated along with the program */
+namespace cuda { namespace std {
+using namespace ::std;
+using ::std::abs; using ::std::exp; using ::std::log; using ::std::sqrt; using ::std::pow; using ::std::sin; using ::std::cos; using ::std::swap;
+} }
 #define memcpy(d, s, n) c2m::copy_bytes(d, s, n)
 #define memset(d, v, n) c2m::set_bytes(d, v, n)
 namespace c2m {

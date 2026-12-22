@@ -44,7 +44,7 @@ CODES = {
     "C2M105": (STOP, "memory allocation inside a kernel", "Metal cannot allocate memory in a shader.", "Allocate a pool on the host and hand out offsets with atomicAdd."),
     "C2M106": (STOP, "inline assembly", "PTX assembly has no Metal equivalent.", "Write the operation in C++; most bit tricks have a function in cuda2metal_device.h."),
     "C2M107": (STOP, "recursive kernel launch or cooperative groups", "Metal kernels cannot launch kernels, and there is no barrier across the whole grid. Blocks and tiles of cooperative groups work.", "Split the kernel at each grid.sync() and launch the pieces from the host."),
-    "C2M108": (STOP, "library call in device code", "The function comes from a library that has no Metal version here.", "See the library table in docs/porting-guide.md."),
+    "C2M108": (STOP, "library call in device code", "The function comes from a library that has no Metal version here.", "For std:: try cuda::std::, which brings array, pair, optional, span, complex, bit functions and more into kernels. For other libraries see the table in docs/porting-guide.md."),
     "C2M109": (STOP, "static variable inside a function", "Metal has no function-scope static variables.", "Make it const, or pass it as a __device__ variable."),
     "C2M111": (STOP, "code hidden in a macro", "A pointer type or call that needs a change comes out of a macro, so it cannot be edited in place.", "Replace the macro with an inline function and translate again."),
     "C2M112": (STOP, "unsupported device function", "There is no Metal implementation of this CUDA function in cuda2metal_device.h.", "See docs/api-coverage.md for what exists; add the missing function to your copy of the header."),

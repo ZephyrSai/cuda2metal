@@ -520,6 +520,9 @@ template <class T> inline void sincos(T x, double* s, double* c) { *s = sin((dou
 inline int __popc(unsigned int x) { return __builtin_popcount(x); }
 inline int __clz(unsigned int x) { return x ? __builtin_clz(x) : 32; }
 inline int __ffs(int x) { return __builtin_ffs(x); }
+inline int __popcll(unsigned long long x) { return __builtin_popcountll(x); }
+inline int __clzll(long long x) { return x ? __builtin_clzll(x) : 64; }
+inline int __ffsll(long long x) { return __builtin_ffsll(x); }
 inline float __uint_as_float(unsigned int x) { float r; memcpy(&r, &x, 4); return r; }
 inline float __int_as_float(int x) { float r; memcpy(&r, &x, 4); return r; }
 inline unsigned int __float_as_uint(float x) { unsigned int r; memcpy(&r, &x, 4); return r; }

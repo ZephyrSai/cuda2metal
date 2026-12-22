@@ -12,6 +12,7 @@ from .lexer import Edits, Macro, Source, expand_macros, lex
 from .shapes import Key, Shape, key_in, shape_in, spaces_in, suffix
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+KIT = os.path.join(HERE, "runtime", "cuda") + os.sep           # headers of the kit that are translated like the program itself
 PARSE_ARGS = ["-x", "cuda", "--cuda-host-only", "-nocudainc", "-nocudalib", "-DC2M_PARSE", "-D__CUDACC__=1", "-D__NVCC__=1", "-D__CUDA_ARCH__=900",
               "-isystem", os.path.join(HERE, "runtime"), "-isystem", os.path.join(HERE, "parse"), "-include", "cuda_runtime.h", "-Xclang", "-fcuda-allow-variadic-functions", "-Wno-everything", "-ferror-limit=0"]
 
@@ -20,7 +21,7 @@ LANE_FUNCS = {"__shfl_sync", "__shfl_down_sync", "__shfl_up_sync", "__shfl_xor_s
 WARP_FUNCS = LANE_FUNCS | {"__ballot_sync", "__any_sync", "__all_sync", "__ballot", "__any", "__all", "__activemask", "__syncwarp", "__match_any_sync", "__match_all_sync"}
 VOTES = {"__syncthreads_count", "__syncthreads_and", "__syncthreads_or"}
 # functions of the kit's own headers that need the kernel's indices: what the translator adds in front of their arguments
-NEEDS = {"this_thread_block": ("threadIdx", "blockDim", "simdLane"), "this_grid": ("threadIdx", "blockIdx", "blockDim", "gridDim"), "coalesced_threads": ("simdLane",)}
+NEEDS = {"this_thread_block": ("threadIdx", "blockDim", "blockIdx", "gridDim", "simdLane"), "this_grid": ("threadIdx", "blockDim", "blockIdx", "gridDim"), "coalesced_threads": ("simdLane",)}
 NO_METAL = {"__trap", "atomicCAS:unsigned short", "__nanosleep"}
 VECTOR = re.compile(r"^(?:const |volatile )*(u?(?:char|short|int|long|longlong)|float|double)([1234])$")
 FUNCS = ("FunctionDecl", "FunctionTemplate", "CXXMethod", "CXXConstructor", "CXXConversion", "CXXDestructor")
@@ -246,6 +247,11 @@ class Unit:
     def is_project(self, path):
         return bool(path) and path in self._project
 
+    @property
+    def files(self):
+        """the program's own files: without the parts of the kit that are translated like them"""
+        return [f for f in self._project if not f.startswith(KIT)]
+
     def order(self, file, off):
         k = (off,)
         while file != self.path:
@@ -265,7 +271,7 @@ class Unit:
             if not f:
                 continue
             if f not in self._checked:
-                self._checked[f] = not c.in_system_header and not f.startswith(HERE)
+                self._checked[f] = (not c.in_system_header and not f.startswith(HERE)) or f.startswith(KIT)
                 if self._checked[f]:
                     self._project.add(f)
             if not self._checked[f]:
@@ -494,7 +500,8 @@ class Unit:
         for f in self.functions.values():
             f.variants = {k: v for k, v in f.variants.items() if id(v) in seen}
 
-    def analyze(self, cursor, spaces, this, shape=None):
+    def analyze(self, cursor, spaces, this, shape=None, ret=None):
+        """`ret`: what it returns, for the body of a template, which has no types of its own yet"""
         key = (cursor.usr, spaces, this, shape)
         cx = self.contexts.get(key)
         if cx is None:
@@ -503,6 +510,8 @@ class Unit:
             if vkey not in fn.variants:
                 fn.variants[vkey] = Variant(fn, spaces, this, shape)
             cx = self.contexts[key] = Flow(self, fn, fn.variants[vkey], cursor, spaces, this, shape)
+            if ret:
+                cx.ret = list(ret)
             cx.run()
         return cx
 
@@ -955,8 +964,8 @@ class Flow:
             out = self.ev(k)
         return out
 
-    def _loop(self, e):
-        out = self._children(e)
+    def _loop(self, e, out=None):
+        out = out or self._children(e)
         if not self.unit.guard:
             return out
         body = e.kids[0] if e.kind == "DoStmt" else e.kids[-1]
@@ -984,7 +993,39 @@ class Flow:
             self.edits.insert(end, " }")
         return out
 
-    _ForStmt = _WhileStmt = _DoStmt = _CXXForRangeStmt = _loop
+    _ForStmt = _WhileStmt = _DoStmt = _loop
+
+    def _CXXForRangeStmt(self, e):
+        """for (T& x : object) calls begin() and end() without anyone having written so"""
+        var, body = next(k for k in e.kids if k.kind == "VarDecl"), e.kids[-1]
+        over = e.kids[-2]
+        loc, lv = self.ev(over)
+        first = next((x.referenced for x in var.walk() if x.kind == "DeclRefExpr" and x.name.startswith("__begin")), None)
+        points = [loc or "thread"] + list(lv)
+        if first is not None and strip(over.type).is_record:
+            begin = next((x.referenced for x in first.walk() if x.kind == "CallExpr" and x.name == "begin"), None)
+            begin = begin.definition if begin is not None and not begin.definition.null else begin
+            if begin is None or not self.unit.is_project(begin.location[0]):
+                self.diag("C2M108", over, "a loop over %s" % strip(over.type).spelling)
+            else:
+                shape = self.unit.part(shape_in(lv) or self.temp(over, begin.parent), begin.parent) if self.unit.is_split(begin.parent) else None
+                record = begin.parent
+                if not record.kids and not record.template.null:     # libclang lists the members of the template only
+                    record = record.template
+                for m in [begin] + [k for k in record.kids if k.name == "end"]:
+                    if m.kind == "CXXMethod" and not m.args and m.is_const_method == begin.is_const_method:
+                        m = m if m is begin or m.definition.null else m.definition
+                        cx = self.unit.analyze(m, (), loc or "thread", shape.key(self.settled) if shape else None, None if m is begin else like)
+                        self.calls.append((self.fn, None, cx, False))
+                        if m is begin:
+                            points, like = spaces_in(cx.ret), cx.ret
+        if first is not None:
+            self.vars[first.location[:2]] = points
+        self.ev(var)
+        c = self._peel(body)
+        if c.kind == "CallExpr":
+            self.unused.add(c.start[:2])
+        return self._loop(e, self.ev(body) or (None, []))
 
     def _guard_declarations(self):
         """constructors and operators cannot take an extra argument, so they count for themselves"""
@@ -1850,4 +1891,5 @@ class Flow:
 
 STD_OK = {"abs", "fabs", "sqrt", "exp", "log", "sin", "cos", "tan", "tanh", "pow", "floor", "ceil", "round", "fmod", "min", "max", "swap", "isnan", "isinf", "isfinite", "atan2",
           "numeric_limits", "infinity", "epsilon", "lowest", "quiet_NaN", "fma", "fmin", "fmax", "fabsf", "sqrtf", "acos", "asin", "atan", "sinh", "cosh", "log2", "log10", "exp2", "trunc",
-          "cbrt", "hypot", "erf", "erfc", "copysign", "operator bool", "operator()", "expm1", "log1p", "rint", "nearbyint", "ldexp", "frexp", "signbit"}
+          "cbrt", "hypot", "erf", "erfc", "copysign", "operator bool", "operator()", "expm1", "log1p", "rint", "nearbyint", "ldexp", "frexp", "signbit",
+          "clamp", "move", "fdim", "remainder", "asinh", "acosh", "atanh", "lround", "lrint", "llround", "llrint", "tgamma", "lgamma", "nextafter", "isnormal", "max_digits10", "denorm_min", "declval"}

@@ -1,0 +1,4 @@
+/* cuda/std/climits for macOS: see c2m_std.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include <climits>
+#include "c2m_std.h"

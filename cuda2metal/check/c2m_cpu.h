@@ -104,9 +104,6 @@ template <class T> void __nv_atomic_store_n(T* p, T v, int) { __atomic_store(p, 
 #define __NV_ATOMIC_SEQ_CST 5
 
 /* bits and numbers (the ones shared host code also uses are in cuda_runtime.h) */
-inline int __popcll(unsigned long long x) { return __builtin_popcountll(x); }
-inline int __clzll(long long x) { return x ? __builtin_clzll(x) : 64; }
-inline int __ffsll(long long x) { return __builtin_ffsll(x); }
 inline unsigned __brev(unsigned x) { return __builtin_bitreverse32(x); }
 inline unsigned long long __brevll(unsigned long long x) { return __builtin_bitreverse64(x); }
 inline int __mul24(int a, int b) { return (int)((unsigned)((int)((unsigned)a << 8) >> 8) * (unsigned)((int)((unsigned)b << 8) >> 8)); }
