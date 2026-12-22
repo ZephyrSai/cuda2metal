@@ -436,7 +436,10 @@ class MetalUnit(Unit):
         e = Edits().merged(v.edits)
         self.call_edits(v, e)
         self.literal_edits(v, e)
-        e = e.merged(self.signature_edits(v, c))
+        written = c
+        if c.params and pattern.params and not (start <= c.params[0].start[1] < end):
+            written = pattern           # clang gives the parameters of a class template's method where the class declares them
+        e = e.merged(self.signature_edits(v, written))
         self.drop_untaken(v, pattern, e)
         return self.render(f, start, end, e)
 
