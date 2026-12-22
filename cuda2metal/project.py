@@ -3,6 +3,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+from collections import Counter
 
 from . import __version__, clang
 from .analyze import HERE
@@ -14,6 +16,9 @@ from .metal import MetalUnit
 METAL_FLAGS = ["-std=metal3.2", "-fno-fast-math", "-fmetal-enable-logging", "-Wno-c++17-extensions"]
 LIBRARIES = {"cublas": "cuBLAS", "cufft": "cuFFT", "curand": "cuRAND", "thrust": "Thrust", "cusparse": "cuSPARSE", "cusolver": "cuSOLVER", "cudnn": "cuDNN", "npp": "NPP",
              "cub": "CUB", "nvcomp": "nvCOMP", "cutlass": "CUTLASS", "stdexec": "stdexec", "mma": "mma.h", "curand_kernel": "cuRAND device API"}
+
+# words that a generated line has and its source line has not, or that say nothing about which line it is
+COMMON = {"device", "thread", "threadgroup", "constant", "const", "int", "float", "void", "return", "if", "for", "uint3", "threadIdx", "blockIdx", "blockDim", "gridDim", "c2m", "c2m_guard", "launch", "i", "0", "1"}
 
 
 def api_names():
@@ -43,6 +48,8 @@ class Project:
         self.diags = Diagnostics()
         self.host, self.metal, self.units, self.sources = {}, {}, [], []
         self.checked = {}
+        self.origin = {}                    # a generated host file -> the file it came from
+        self.texts = {}
         self.parse_errors = []
         self.uses_double = False
 
@@ -94,6 +101,7 @@ class Project:
             out = base + ".cpp" if ext == ".cu" else r
             if ext == ".cu" and any(self.rel(g) == out for g in self.files):
                 out = base + ".cu.cpp"
+            u.host_file = out
             for p in u.files:
                 self._host_scan(u, p, known)
                 self.checked[out if p == f else self.rel(p)] = cpu.text(p)
@@ -112,6 +120,13 @@ class Project:
                 self.checked[self.rel(u.path)] = HostWriter(u, check=True).text(u.path)
         for r in self.sources:
             self.checked.setdefault(r, self.host[r])
+        for u in self.units:
+            for p in u.files:
+                self.origin.setdefault(self.rel(p), p)
+            self.origin[u.host_file] = u.path
+        for p in self.origin.values():
+            with open(p, encoding="latin-1") as f:
+                self.texts[p] = f.read()
         return self
 
     def _managed_pointers(self, u):
@@ -143,7 +158,78 @@ class Project:
             if key in LIBRARIES and not os.path.exists(os.path.join(os.path.dirname(path), m.group(1))):
                 self.diags.add("C2M201" if key not in ("curand_kernel", "mma") else "C2M108", u.where(path, m.start()), "%s (%s)" % (LIBRARIES[key], m.group(1)))
 
+    # ---------------------------------------------------------------- compilers
+    def blame(self, log):
+        """turns a compiler's errors about the generated files into messages about the CUDA source; returns how many it could place"""
+        if any(d[0] == "C2M203" for d in self.diags.items):
+            return 0                                        # the source itself was not understood: these errors only follow from that
+        known = {where for code, where, _, _ in self.diags.blocking if code != "C2M204"}
+        placed, waiting = 0, None
+        for text in log.split("\n"):
+            m = re.match(r"(\S.*?):(\d+):(\d+): (?:fatal )?(error|note): (.*)", text)
+            link = re.match(r"\s+\"(.+)\", referenced from:", text)
+            if link:
+                self.diags.add("C2M204", (self.files[0], 1), "nothing defines %s" % link.group(1))
+                placed += 1
+                waiting = None
+            if not m:
+                continue
+            if m.group(4) == "error":
+                waiting = m.group(5)
+            elif waiting is None or not re.search(r"requested here|expanded from|in instantiation", m.group(5)):
+                continue
+            at = self._source_line(m.group(1), int(m.group(2)))
+            if at is None:
+                continue                                    # inside the kit's own headers: one of the notes that follow says who used it
+            if at not in known:
+                self.diags.add("C2M204", at, "%s (%s:%s)" % (waiting, m.group(1), m.group(2)))
+            placed += 1
+            waiting = None
+        return placed
+
+    def _source_line(self, name, line):
+        """(source file, line) for a line of a generated file"""
+        name = os.path.normpath(name)
+        stem = re.match(r"metal/(\w+)\.metal$", name)
+        host = name[len("check/"):] if name.startswith("check/") else name
+        if stem and stem.group(1) in self.metal:
+            unit = next(u for u in self.units if u.stem == stem.group(1))
+            text, files = self.metal[stem.group(1)], unit.files
+        elif host in self.origin:
+            text = (self.checked if name != host else self.host)[host].decode("latin-1")
+            files = [self.origin[host]]
+        else:
+            return None
+        made = text.split("\n")
+
+        def words(t):
+            return Counter(w for w in re.findall(r"\w+", t) if w not in COMMON)
+        sources = [(f, n, words(t)) for f in files for n, t in enumerate(self.texts[f].split("\n"), 1)]
+        for up in range(line - 1, max(-1, line - 40), -1):  # a line that says too little is placed by the one above it
+            want = words(made[up]) if up < len(made) else Counter()
+            if sum(want.values()) < 2:
+                continue
+            best = max(((sum((want & have).values()) / max(sum(want.values()), sum(have.values()), 1), -abs(n - up), f, n) for f, n, have in sources), default=None)
+            if best and best[0] >= 0.3:
+                return best[2], best[3]
+        return files[0], 1
+
+    def try_metal(self, out):
+        """asks Metal's compiler about each .metal file, if there is one on this machine"""
+        if sys.platform != "darwin" or subprocess.run(["xcrun", "-f", "metal"], capture_output=True).returncode:
+            return True
+        runs = [subprocess.Popen(["xcrun", "metal"] + METAL_FLAGS + ["-fsyntax-only", "-Ic2m", "metal/%s.metal" % s], cwd=out, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for s in sorted(self.metal)]
+        logs = [r.communicate()[0] for r in runs]
+        bad = [log for r, log in zip(runs, logs) if r.returncode]
+        for log in bad:
+            self.blame(log)
+        return not bad
+
     # ---------------------------------------------------------------- output
+    def write_report(self, out):
+        with open(os.path.join(out, "PORTING.md"), "w") as f:
+            f.write(self.report())
+
     def write(self, out):
         os.makedirs(os.path.join(out, "c2m"), exist_ok=True)
         os.makedirs(os.path.join(out, "metal"), exist_ok=True)
@@ -160,8 +246,7 @@ class Project:
                 f.write(text.encode("latin-1", "replace"))
         with open(os.path.join(out, "Makefile"), "w") as f:
             f.write(self.makefile())
-        with open(os.path.join(out, "PORTING.md"), "w") as f:
-            f.write(self.report())
+        self.write_report(out)
         return out
 
     def extra_flags(self):

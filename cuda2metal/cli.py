@@ -46,29 +46,40 @@ def summary(p, out=sys.stdout):
             print("  %s:%d  %s %s: %s" % (p.rel(f), line, code, CODES[code][1], detail), file=out)
 
 
+def built(p, folder, target=None):
+    """builds it, and says what stands in the way in terms of the CUDA source"""
+    ok, log = build(folder, target)
+    if not ok and not p.blame(log):
+        print(log, file=sys.stderr)
+    if p.diags.blocking:
+        summary(p, sys.stderr)
+    if not ok:
+        print("to look at the generated files: python3 -m cuda2metal port ... -o a-new-folder", file=sys.stderr)
+    return ok
+
+
 def cmd_port(a):
     p = project(a, a.name)
     p.write(a.output)
-    summary(p)
-    print("wrote %s. Read PORTING.md first, then: make -C %s check" % (a.output, a.output))
     if a.build:
         ok, log = build(a.output)
-        if not ok:
+        if not ok and not p.blame(log):
             print(log)
-            return 1
+    else:
+        ok = p.try_metal(a.output) or True
+    p.write_report(a.output)
+    summary(p)
+    print("wrote %s. Read PORTING.md first, then: make -C %s check" % (a.output, a.output))
+    if a.build and ok:
         print("built %s" % os.path.join(a.output, p.name))
-    return 0
+    return 0 if ok else 1
 
 
 def cmd_run(a):
     with tempfile.TemporaryDirectory(prefix="cuda2metal-") as tmp:
         p = project(a, "app")
         p.write(tmp)
-        if p.diags.blocking:
-            summary(p, sys.stderr)
-        ok, log = build(tmp)
-        if not ok:
-            print(log, file=sys.stderr)
+        if not built(p, tmp):
             return 1
         return subprocess.call([os.path.join(tmp, "app")] + a.args)
 
@@ -78,11 +89,7 @@ def cmd_check(a):
     with tempfile.TemporaryDirectory(prefix="cuda2metal-") as tmp:
         p = project(a, "app")
         p.write(tmp)
-        if p.diags.blocking:
-            summary(p, sys.stderr)
-        ok, log = build(tmp, "app_check")
-        if not ok:
-            print(log, file=sys.stderr)
+        if not built(p, tmp, "app_check"):
             return 1
         env = dict(os.environ)
         if a.cpu_only:
@@ -101,7 +108,7 @@ def cmd_scan(a):
 def cmd_explain(a):
     c = CODES.get(a.code.upper())
     if not c:
-        raise ToolError("unknown code %s; codes run from C2M001 to C2M203" % a.code)
+        raise ToolError("unknown code %s; codes run from C2M001 to C2M204" % a.code)
     print("%s: %s (%s)\n\n%s\n\nWhat to do: %s" % (a.code.upper(), c[1], c[0], c[2], c[3]))
     return 0
 

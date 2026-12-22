@@ -2,7 +2,7 @@
 import re
 
 from .analyze import BUILTIN_VARS, FUNCS, RECORDS, levels_of, own_fields, strip
-from .lexer import Edits, Source, lex
+from .lexer import Edits, Macro, Source, lex
 from .metal import KEYWORDS
 
 
@@ -77,6 +77,7 @@ class HostWriter:
             self._handles(f)
             if check:
                 self._shared_for_cpu(f)
+                self._both_halves(f)
         self._lambdas()                     # after the launches: a lambda can be the first argument of one
 
     def _lambdas(self):
@@ -148,6 +149,25 @@ class HostWriter:
             dims = src.text[src.match(toks[bracket].start):toks[j].start].strip()
             text = "%s (*%s)%s = (%s (*)%s)c2m::cpu::shared_memory;" % (kind, name.text, dims, kind, dims) if dims else "%s* %s = (%s*)c2m::cpu::shared_memory;" % (kind, name.text, kind)
             self._e(file).replace(lo, toks[j].end, text)
+
+    def _both_halves(self, file):
+        """#ifdef __CUDA_ARCH__ inside a function: kernels run on the CPU take the GPU's branch, everyone else the host's"""
+        src, dropped = self.unit.src(file), self.unit.dropped(file)
+        spots = [m.start() for m in re.finditer(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b[^\n]*\b__CUDA_ARCH", src.text, re.M)]
+        if not spots:
+            return
+        bodies = {b.start[1]: b.end[1] for it in self.unit.items if it.file == file for c in it.cursors for x in c.walk() if x.kind in FUNCS or x.kind == "FunctionTemplate"
+                  for b in x.kids if b.kind == "CompoundStmt" and b.start[0] == file}
+        for s, e in bodies.items():
+            if not any(s < at < e for at in spots) or any(a < s and e <= b for a, b in bodies.items() if any(a < at < b for at in spots)):
+                continue
+            text, at = "", s
+            for a, b in dropped:
+                if s <= a and b <= e:
+                    text += src.text[at:a] + "\n" * src.text.count("\n", a, b)
+                    at = b
+            self._e(file).insert(s, "{ if (c2m::cpu::me) %s else " % (text + src.text[at:e]))
+            self._e(file).insert(e, " }", first=True)
 
     def _e(self, file):
         return self.edits.setdefault(file, Edits())
@@ -285,7 +305,8 @@ class HostWriter:
         return below(path[n], path[:n]) if n else None
 
     def _handles(self, file):
-        """a kernel used as a value: (void*)k -> (void*)c2m::entry(k), so that cudaLaunchKernel and graphs can find out what it takes"""
+        """a kernel used as a value: `p = k` -> `p = c2m::kernel_value<decltype(&k), k>::of`, a function with the kernel's own parameters that
+        p<<<...>>>() can call; cudaLaunchKernel and graphs find out from it what the kernel takes"""
         names = {k.name.split("<")[0] for k in self.unit.kernels}
         src = self.unit.src(file)
         toks = [t for t in src.tokens if t.kind != "comment"]
@@ -300,15 +321,76 @@ class HostWriter:
             if not any("attribute(global)" in c.attrs for c in named if not c.null):
                 continue
             after = src.next(ref.end[1])
-            while after and after.text == ")":
-                after = src.next(after.end)
             asks = next((c for c in reversed(path) if c.kind == "CallExpr"), None)
-            if (after and after.text == "<<<") or (asks is not None and re.match(r"cuda(Func|Occupancy)", asks.name)):
+            if (after and after.text == "<<<") or (asks is not None and (re.match(r"cuda(Func|Occupancy)", asks.name) or self._is_callee(asks, path))):
                 continue
-            self._e(file).insert(ref.start[1], "c2m::entry(")
-            self._e(file).insert(ref.end[1], ")", first=True)
+            text = src.text[ref.start[1]:ref.end[1]]
+            same = {c.usr for c in self.unit.kernel_decls if c.name.split("<")[0] == t.text}
+            kind = ref.type.canonical.spelling if len(same) > 1 else ""         # several kernels with this name: its parameters say which one
+            m = re.match(r"void \((.*)\)$", kind)
+            sig = "void (*)(const c2m::launch&%s)" % (", " + m.group(1) if m.group(1) not in ("", "void") else "") if m else "decltype(&%s)" % text
+            self._e(file).replace(ref.start[1], ref.end[1], "(c2m::kernel_value<%s, %s>::of)" % (sig, text))
+
+    @staticmethod
+    def _is_callee(call, path):
+        """is the last name of the path what this call launches, for example through a macro?"""
+        i = next(n for n, c in enumerate(path) if c is call)
+        return call.referenced.kind != "CXXConstructor" and bool(call.kids) and all(c.start == call.kids[0].start for c in path[i + 1:])
+
+    def _callee(self, toks, i):
+        """the tokens in front of <<<: where the expression that is launched begins, and whether it is a kernel or a pointer to one"""
+        j = i - 1
+        first, plain = i, True
+        while j >= 0:
+            t = toks[j]
+            if t.text in (")", "]", ">", ">>"):
+                close, open_ = {")": (")", "("), "]": ("]", "["), ">": (">", "<"), ">>": (">", "<")}[t.text]
+                depth, plain = 0, plain and t.text in (">", ">>")
+                while j >= 0:
+                    depth += toks[j].text.count(close) - toks[j].text.count(open_) if toks[j].text in (close, open_, close * 2) else 0
+                    if depth <= 0:
+                        break
+                    j -= 1
+                first = j
+                j -= 1
+                if j >= 0 and (toks[j].kind == "ident" and toks[j].text not in ("return", "else", "do") or toks[j].text in (")", "]")):
+                    continue
+                break
+            if t.kind != "ident":
+                break
+            first = j
+            if j and toks[j - 1].text in (".", "->", "::"):
+                plain &= toks[j - 1].text == "::"
+                j -= 2
+                continue
+            break
+        return first, plain
+
+    def _direct(self, file, toks, first, i, names):
+        """is this the name of a kernel, or a variable that holds one?"""
+        name = next((t for t in reversed(toks[first:i]) if t.kind == "ident" and t.text in names), None)
+        path = self._reference_at(file, toks[first].start)
+        r = path[-1].referenced if path else None
+        if r is not None and not r.null:
+            return r.kind not in ("VarDecl", "ParmDecl", "FieldDecl", "NonTypeTemplateParameter")
+        macro = next((m for m in (Macro(src_line) for src_line in self._macros_around(file, toks[i].start)) if m.params and toks[i - 1].text in m.params), None)
+        if macro is not None:                               # #define LAUNCH(F, ...) F<<<...>>>(...): look at what F is
+            at, src = macro.params.index(toks[i - 1].text), self.unit.src(file)
+            for f in self.unit.files:
+                code = [t for t in self.unit.src(f).tokens if t.kind != "comment"]
+                for n, t in enumerate(code[:-1]):
+                    if t.text == macro.name and code[n + 1].text == "(" and (n < 1 or code[n - 1].text != "define"):
+                        given = self.unit.src(f).arguments(code[n + 1].start)
+                        if at < len(given) and re.match(r"(?:\w+\s*::\s*)*(\w+)", given[at].strip()) and re.match(r"(?:\w+\s*::\s*)*(\w+)", given[at].strip()).group(1) not in names:
+                            return False
+            return True
+        return name is not None
+
+    def _macros_around(self, file, at):
+        return [self.unit.src(file).text[i.start:i.end] for items in self.unit.macros.values() for i in items if i.file == file and i.start <= at < i.end]
 
     def _launches(self, file):
+        names = {k.name.split("<")[0] for k in self.unit.kernel_decls}
         src = self.unit.src(file)
         toks = [t for t in src.tokens if t.kind != "comment"]
         i = 0
@@ -319,6 +401,12 @@ class HostWriter:
                     j += 1
                 if j + 1 < len(toks) and toks[j + 1].text == "(":
                     cfg = src.text[toks[i].end:toks[j].start].strip()
+                    first, plain = self._callee(toks, i)
+                    if not plain or not self._direct(file, toks, first, i, names):      # a pointer to a kernel: f<<<cfg>>>(a) -> c2m::at(c2m::launch(cfg), f)(a)
+                        self._e(file).insert(toks[first].start, "c2m::at(c2m::launch(%s), " % cfg)
+                        self._e(file).replace(toks[i].start, toks[j].end, ")")
+                        i = j + 1
+                        continue
                     self._e(file).replace(toks[i].start, toks[j].end, "")
                     empty = toks[j + 2].text == ")"
                     self._e(file).insert(toks[j + 1].end, "c2m::launch(%s)%s" % (cfg, "" if empty else ", "))

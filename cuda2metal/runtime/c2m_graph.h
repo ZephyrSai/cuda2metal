@@ -89,6 +89,20 @@ template <class... A> auto entry(void (&f)(const launch&, A...)) -> void (&)(con
     enter((const void*)&f, {{(unsigned)sizeof(A)...}, [](const void* g, const launch& at, void** args) { call_with<A...>(g, at, args, std::index_sequence_for<A...>()); }});
     return f;
 }
+/* p<<<cfg>>>(a) with a pointer p is written c2m::at(c2m::launch(cfg), p)(a): what p points to picks the launch up again with here() */
+launch& here();
+template <class... E> struct at_pointer { launch at; void (*f)(E...); void operator()(E... a) const { here() = at; f(a...); } };
+template <class... E> struct at_kernel { launch at; void (*f)(const launch&, E...); void operator()(E... a) const { f(at, a...); } };
+template <class... E> at_pointer<E...> at(const launch& l, void (*f)(E...)) { return {l, f}; }
+template <class... E> at_kernel<E...> at(const launch& l, void (*f)(const launch&, E...)) { return {l, f}; }
+/* a kernel as a value: a function that takes what the kernel takes, as in CUDA */
+template <class F, F K> struct kernel_value;
+template <class... E, void (*K)(const launch&, E...)> struct kernel_value<void (*)(const launch&, E...), K> {
+    static const bool known;
+    static void of(E... a) { (void)known; const launch l = here(); K(l, a...); }
+    static void call(const void*, const launch& l, void** args) { call_with<E...>((const void*)K, l, args, std::index_sequence_for<E...>()); }
+};
+template <class... E, void (*K)(const launch&, E...)> const bool kernel_value<void (*)(const launch&, E...), K>::known = (enter((const void*)&of, {{(unsigned)sizeof(E)...}, call}), true);
 /* while a stream is captured its launches become steps of a graph; `again` does the same launch in another stream */
 bool captured(const launch& at, std::function<void(const launch&)> again);
 /* n values of 1, 2 or 4 bytes, in a stream */
@@ -105,9 +119,9 @@ private:
 /* the module that "path/name.ptx" (or .cubin, .fatbin) was made from; null if name.cu is not part of the program */
 const char* module(const char* file);
 }
-template <class... E, class... A> inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void (*kernel)(const c2m::launch&, E...), A&&... args) {
+template <class... E, class... A> inline cudaError_t cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void (*kernel)(E...), A&&... args) {
     if (cudaError_t e = c2mCheckLaunchAttributes(c)) return e;
-    kernel(c2m::launch(c->gridDim, c->blockDim, c->dynamicSmemBytes, c->stream), std::forward<A>(args)...);
+    c2m::at(c2m::launch(c->gridDim, c->blockDim, c->dynamicSmemBytes, c->stream), kernel)(std::forward<A>(args)...);
     return cudaPeekAtLastError();
 }
 #endif

@@ -12,8 +12,10 @@ TYPES3 = {t + "3": "packed_" + t + "3" for t in ("char", "uchar", "short", "usho
 RENAMES = dict(TYPES3, **{"dim3": "uint3", "double": "f64", "double2": "f64x2", "double3": "f64x3", "double4": "f64x4", "__inline__": "inline", "restrict": "__restrict",
                           "longlong3": "packed_long3", "ulonglong3": "packed_ulong3", "longlong4": "long4", "ulonglong4": "ulong4", "longlong2": "long2", "ulonglong2": "ulong2",
                           "cuDoubleComplex": "f64x2", "__shared__": "threadgroup", "__constant__": "constant", "ssize_t": "long", "__volatile__": "volatile", "_Bool": "bool"})
-KEYWORDS = {"kernel", "vertex", "fragment", "device", "constant", "thread", "threadgroup", "threadgroup_imageblock", "ray_data", "object_data", "sampler", "imageblock"}
+KEYWORDS = {"kernel", "vertex", "fragment", "device", "constant", "thread", "threadgroup", "threadgroup_imageblock", "ray_data", "object_data", "sampler", "imageblock", "coherent", "as_type"}
 TYPE_WORDS = {"half", "half2", "half3", "half4", "bfloat", "bfloat2", "bfloat3", "bfloat4", "uint", "uchar", "ushort", "ulong"}     # fine as variable names in C++, types in Metal
+# vector types that Metal has or has reserved: a project's own int8, float16 or simd needs another name
+RESERVED = re.compile(r"(?:simd_)?(?:packed_)?(?:bool|char|uchar|short|ushort|int|uint|long|ulong|llong|ullong|half|bfloat|float|double|quad)(?:2|3|4|8|16)(?:x[234])?$|(?:quad|llong|ullong|complex|imaginary|simd|metal)$")
 METAL_TYPES = {"array", "vec", "matrix", "sampler", "atomic", "access", "filter", "address", "coord", "tuple", "uniform", "bias", "level", "gradient", "packed_vec", "tensor", "extents", "patch"}
 METAL_FUNCS = set("""abs absdiff acos acosh addsat all any asin asinh atan atan2 atanh ceil clamp clz copysign cos cosh cospi cross ctz deinterleave determinant distance distance_squared
 divide dot exp exp10 exp2 extract_bits fabs faceforward fdim floor fma fmax fmax3 fmedian3 fmin fmin3 fmod fract frexp hadd ilogb insert_bits interleave isfinite isinf isnan isnormal isordered
@@ -64,7 +66,7 @@ class MetalUnit(Unit):
         self.variables = set()
         super().__init__(path, args, diags, by_name)
         for i in self.items:
-            if i.kind == "type" and i.name in METAL_TYPES:
+            if i.kind == "type" and (i.name in METAL_TYPES or RESERVED.match(i.name or "")):
                 self.rename_types[i.name] = i.name + "_"
         if not any(os.path.basename(f) in ("cuda_fp16.h", "cuda_bf16.h") for f in self.includes):
             for v in self.reached:
@@ -73,6 +75,9 @@ class MetalUnit(Unit):
             for i in self.items:
                 if i.kind == "type":
                     self.variables.update(k.name for c in i.cursors for k in c.kids if k.kind == "FieldDecl" and k.name in TYPE_WORDS)
+
+    def word_for(self, name):
+        return self.rename_types.get(name) or self.safe(name)
 
     def safe(self, name):
         return name + "_" if name in KEYWORDS or name in self.variables else name
@@ -170,7 +175,7 @@ class MetalUnit(Unit):
     # ---------------------------------------------------------------- names
     def renamed(self, d):
         name = d.name.split("<")[0]
-        if name.startswith("operator") or name not in METAL_FUNCS | COMPAT | KEYWORDS:
+        if name.startswith("operator") or name not in METAL_FUNCS | COMPAT | KEYWORDS or d.parent.kind in RECORDS:
             return None
         if d.parent.kind == "Namespace" and d.parent.name and not d.parent.name.startswith("("):
             return None
@@ -850,7 +855,10 @@ class MetalUnit(Unit):
                 if c.kind == "TypeAliasDecl" and eq:
                     self._place(e, it.file, src.next(eq.end).start, it.end - 1, [None] * 4)
                 else:
-                    self._place(e, it.file, src.next(it.start).end, c.location[1], [None] * 4)
+                    self._place(e, it.file, src.next(src.next(it.start).end).start, c.location[1], [None] * 4)
+        named = [c for c in it.cursors if c.kind == "TypedefDecl"]
+        if len(named) > 1 and len(named) == len(it.cursors) and any(levels_of(c.type) for c in named) and not any(c.type.canonical.is_array for c in named):
+            return "\n".join("typedef %s %s;" % (self.type_text(c.type), self.word_for(c.name)) for c in named)        # `typedef int *a, b;`
         self._flatten(it, bases, e, key)
         for c in it.cursors:
             if any(k.kind == "CXXMethod" and k.is_virtual for k in c.kids):

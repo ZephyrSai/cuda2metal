@@ -997,6 +997,7 @@ cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t) {
 
 /* ------------------------------------------------------------------ kernels as values */
 static std::unordered_map<const void*, c2m::entry_t>& entries() { static auto* e = new std::unordered_map<const void*, c2m::entry_t>; return *e; }
+c2m::launch& c2m::here() { static thread_local launch l(dim3(1), dim3(1)); return l; }
 void c2m::enter(const void* f, const entry_t& e) { LOCK; entries().emplace(f, e); }
 bool c2m::captured(const launch& at, std::function<void(const launch&)> again) {
     LOCK;
