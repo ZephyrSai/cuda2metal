@@ -26,6 +26,7 @@ inline size_t launched = 0;                                 /* how often the GPU
 enum op { add, least, most };
 struct scan_t { unsigned n, inclusive, carried; };
 struct sort_t { unsigned n, blocks, shift, mask, kind, down; };
+inline unsigned lanes = 32;                                 /* the kernels count on SIMD-groups of this width */
 static constexpr unsigned kGroup = 256, kBlock = 4096;
 
 inline std::mutex& turn() { static std::mutex m; return m; }
@@ -48,6 +49,8 @@ inline kernel& find(const std::string& name) {
     if (it == all.end()) it = all.emplace(std::piecewise_construct, std::forward_as_tuple(name), std::forward_as_tuple("c2m_parallel", name)).first;
     return it->second;
 }
+/* asked before anything is touched: a Mac whose GPU cannot run one of these sorts on the CPU */
+template <class... N> bool can(const N&... name) { return (find(name).fits(kGroup, lanes) && ...); }
 template <class... A> void go(const std::string& name, unsigned groups, const A&... a) { find(name).dispatch(launch(dim3(groups), dim3(kGroup)), a...); }
 inline bool visible(const void* p) { size_t off; return p && metal_buffer(p, &off) != nullptr; }
 inline bool worth(size_t n, size_t from) {
@@ -77,6 +80,7 @@ template <class T> bool reduce(const T* in, size_t n, op o, T* result) {
     const std::string name = name_of_sum<T>(o);
     if (name.empty() || !worth(n, sum_from) || !visible(in)) return false;
     std::lock_guard<std::mutex> lock(turn());
+    if (!can("fold" + name)) return false;
     unsigned each = 16;
     while (each < 1024 && groups_for(n, (size_t)kGroup * each) > 1024) each *= 2;
     unsigned m = groups_for(n, (size_t)kGroup * each);
@@ -113,6 +117,7 @@ template <class T> bool scan(const T* in, T* out, size_t n, op o, T start, bool 
     const std::string name = name_of_sum<T>(o);
     if (name.empty() || !worth(n, sum_from) || !visible(in) || !visible(out)) return false;
     std::lock_guard<std::mutex> lock(turn());
+    if (!can("fold" + name, "scan" + name)) return false;
     T* room = (T*)scratch(0, room_for(n) * sizeof(T));
     return room && scan_steps<T>(name, in, out, (unsigned)n, start, inclusive, nothing<T>(o), room) && done();
 }
@@ -121,6 +126,8 @@ template <class T> bool scan(const T* in, T* out, size_t n, op o, T start, bool 
 inline bool sort_bits(const void* in, void* out, const void* vin, void* vout, size_t n, unsigned key_size, unsigned kind, unsigned value_size, bool down, unsigned from, unsigned to) {
     if (!worth(n, sort_from) || !visible(in) || !visible(out) || (value_size && (!visible(vin) || !visible(vout)))) return false;
     std::lock_guard<std::mutex> lock(turn());
+    const std::string size = std::to_string(key_size), move = "sort_move_" + size + "_" + std::to_string(value_size);
+    if (!can("sort_count_" + size, move, std::string("fold_uint_add"), std::string("scan_uint_add"))) return false;
     const unsigned passes = (to - from + 7) / 8, blocks = groups_for(n, kBlock);
     const size_t counters = (size_t)blocks * 256;
     unsigned* counts = (unsigned*)scratch(1, counters * 4);
@@ -128,7 +135,6 @@ inline bool sort_bits(const void* in, void* out, const void* vin, void* vout, si
     const bool same = in == out, spare = passes > 1 || same;
     void *k2 = spare ? scratch(2, n * key_size) : nullptr, *v2 = spare && value_size ? scratch(3, n * value_size) : nullptr;
     if (!counts || !room || (spare && (!k2 || (value_size && !v2))) || !passes) return false;
-    const std::string size = std::to_string(key_size), move = "sort_move_" + size + "_" + std::to_string(value_size);
     const void *k = in, *v = value_size ? vin : in;
     for (unsigned p = 0; p < passes; ++p) {
         const unsigned shift = from + 8 * p, bits = to - shift < 8 ? to - shift : 8;
