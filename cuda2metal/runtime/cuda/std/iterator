@@ -1,0 +1,4 @@
+/* cuda/std/iterator for macOS: see c2m_std.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include <iterator>
+#include "c2m_std.h"

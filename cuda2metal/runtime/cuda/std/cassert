@@ -1,0 +1,4 @@
+/* cuda/std/cassert for macOS: see c2m_std.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include <cassert>
+#include "c2m_std.h"

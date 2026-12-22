@@ -687,6 +687,6 @@ inline f64x2 cuCdiv(f64x2 a, f64x2 b) {
 }
 inline f64 cuCabs(f64x2 a) { return hypot(a.x, a.y); }
 namespace std {
-using ::sqrt; using ::fabs; using ::abs; using ::min; using ::max; using ::exp; using ::log; using ::pow; using ::sin; using ::cos; using ::tan; using ::floor; using ::ceil; using ::isnan; using ::isinf;
-using ::isfinite; using ::fmin; using ::fmax; using ::tanh; using ::atan2; using ::fma; using ::round; using ::trunc; using ::fmod; using ::atan; using ::acos; using ::asin; using ::copysign;
+using ::abs; using ::acos; using ::acosh; using ::asin; using ::asinh; using ::atan; using ::atan2; using ::atanh; using ::cbrt; using ::ceil; using ::copysign; using ::cos; using ::cosh; using ::erf; using ::erfc; using ::exp; using ::exp2; using ::expm1; using ::fabs; using ::fdim; using ::floor; using ::fma; using ::fmax; using ::fmin; using ::fmod; using ::hypot; using ::isfinite; using ::isinf; using ::isnan; using ::ldexp; using ::lgamma; using ::llrint; using ::llround; using ::log; using ::log10; using ::log1p; using ::log2; using ::lrint; using ::lround; using ::max; using ::min; using ::modf; using ::nearbyint; using ::nextafter; using ::pow; using ::remainder; using ::rint; using ::round; using ::signbit; using ::sin; using ::sinh; using ::sqrt; using ::tan; using ::tanh; using ::tgamma; using ::trunc;
 }
+namespace cuda { namespace std { using ::std::abs; using ::std::exp; using ::std::log; using ::std::sqrt; using ::std::pow; using ::std::sin; using ::std::cos; } }

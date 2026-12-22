@@ -73,7 +73,7 @@ class Project:
                     break           # everything after the missing library header would be noise; _host_scan reports it
                 self.diags.add("C2M203", (f, 1), re.sub(r"^.*?error: ", "", e.split("\n")[0]))
             text = u.metal_source()
-            if any(re.search(r"\bcudaHostRegister\b", u.src(p).text) for p in u._project):
+            if any(re.search(r"\bcudaHostRegister\b", u.src(p).text) for p in u.files):
                 self._managed_pointers(u)
             if u.kernels:
                 self.metal[stem] = text
@@ -85,7 +85,7 @@ class Project:
             out = base + ".cpp" if ext == ".cu" else r
             if ext == ".cu" and any(self.rel(g) == out for g in self.files):
                 out = base + ".cu.cpp"
-            for p in u._project:
+            for p in u.files:
                 self._host_scan(u, p, known)
                 self.checked[out if p == f else self.rel(p)] = cpu.text(p)
                 if p == f:
@@ -96,7 +96,7 @@ class Project:
                 elif p not in self.files or self.rel(p) not in self.host:
                     self.host[self.rel(p)] = h.text(p)
             # a .cu file that another file includes keeps its own name as well
-        included = {self.rel(q) for u in self.units for q in u._project if q != u.path}
+        included = {self.rel(q) for u in self.units for q in u.files if q != u.path}
         for u in self.units:
             if self.rel(u.path) in included and self.rel(u.path) not in self.host:
                 self.host[self.rel(u.path)] = HostWriter(u).text(u.path)
@@ -120,7 +120,7 @@ class Project:
             library = t.kind == "ident" and re.match(r"(cublas|cufft|curand)[A-Z_]|(CUBLAS|CUFFT|CURAND)_", t.text)
             if t.kind == "ident" and (library or re.match(r"cuda[A-Z]", t.text)) and t.text not in known:
                 if defined is None:
-                    defined = " ".join(u.src(p).text for p in u._project)
+                    defined = " ".join(u.src(p).text for p in u.files)
                 if re.search(r"(?:#\s*define\s+|\b(?:void|int|bool|auto|double|float|struct|class|enum|cudaError_t|using|typename|size_t)[\s*&]+)%s\b" % t.text, defined) or re.search(r"\b%s\s*(?:=[^=]|;|,)" % t.text, defined):
                     continue
                 self.diags.add("C2M201" if library else "C2M202", u.where(path, t.start), t.text)

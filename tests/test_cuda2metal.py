@@ -357,7 +357,7 @@ SAMPLES = {
     "C2M105": "__global__ void k(int* a) { int* p = new int[4]; a[0] = p[0]; delete[] p; }",
     "C2M106": "__global__ void k(int* a) { int x; asm(\"mov.u32 %0, 1;\" : \"=r\"(x)); a[0] = x; }",
     "C2M107": "__global__ void inner(int* a) { a[0] = 1; } __global__ void k(int* a) { inner<<<1, 1>>>(a); }",
-    "C2M108": "#include <algorithm>\n__global__ void k(int* a) { a[0] = std::clamp(a[0], 1, 5); }",
+    "C2M108": "#include <tuple>\n__global__ void k(int* a) { std::tuple<int, int> t(a[0], 2); a[1] = std::get<0>(t); }",
     "C2M109": "__global__ void k(int* a) { static int n; a[0] = n++; }",
     "C2M111": "struct L { int i; __device__ L() { i = threadIdx.x; } }; __global__ void k(int* a) { L l; a[l.i] = 1; }",
     "C2M112": "__global__ void k(int* a) { __trap(); }",

@@ -1,0 +1,4 @@
+/* cuda/std/cmath for macOS: see c2m_std.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include <cmath>
+#include "c2m_std.h"

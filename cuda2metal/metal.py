@@ -1152,7 +1152,7 @@ class MetalUnit(Unit):
             m = re.match(r"-D(\w+)(?:=(.*))?$", a, re.S)
             if m and re.search(r"\b%s\b" % m.group(1), text):
                 given.append("#define %s %s\n" % (m.group(1), self.retoken(m.group(2)) if m.group(2) is not None else "1"))
-        text = "".join(given) + text + self.layout_checks()
+        text = "".join(given) + pointers_in_angles(text) + self.layout_checks()
         if any(d[0] == "C2M118" for v in self.reached for d in v.diags):
             text += "\n#error \"C2M118: recursive functions give wrong results in Metal; see PORTING.md\"\n"
         doubles = bool(re.search(r"\bf64", text))
@@ -1188,6 +1188,37 @@ class MetalUnit(Unit):
             head += "#include \"cuda2metal_double.h\"\n"
         self.uses_double = doubles
         return head + text
+
+
+def pointers_in_angles(text):
+    """kind<int*>(), decay_t<const T&>: Metal wants to know the memory of a pointer type here as well. Where the code
+    does not say, a pointer is to GPU memory and a reference is to something of the thread's own"""
+    toks = [t for t in lex(text) if t.kind not in ("comment", "space")]
+    edits = []
+    for i, t in enumerate(toks):
+        if t.text not in ("*", "&") or i + 1 >= len(toks) or toks[i + 1].text not in (",", ">", ">>", ">>>"):
+            continue
+        k, depth, start, ok = i - 1, 0, None, False
+        while k > 0:
+            x = toks[k].text
+            if x in (">", ">>"):
+                depth += len(x)
+            elif x == "<":
+                if depth == 0:
+                    start = start if start is not None else k + 1
+                    ok = toks[k - 1].kind == "ident" and toks[k - 1].text not in ("template",)
+                    break
+                depth -= 1
+            elif x == "," and depth == 0:
+                start = start if start is not None else k + 1
+            elif toks[k].kind not in ("ident", "number") and x not in ("::", "*", "&", ","):
+                break
+            k -= 1
+        if ok and start < i and toks[start].kind == "ident" and not {"device", "thread", "threadgroup", "constant"} & {x.text for x in toks[start:i]}:
+            edits.append((toks[start].start, "device " if t.text == "*" else "thread "))
+    for at, word in reversed(edits):
+        text = text[:at] + word + text[at:]
+    return text
 
 
 def variant_name(name, args):

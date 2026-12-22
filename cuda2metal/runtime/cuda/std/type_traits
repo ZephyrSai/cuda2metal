@@ -1,0 +1,4 @@
+/* cuda/std/type_traits for macOS: see c2m_std.h. Part of cuda2metal (MIT License) */
+#pragma once
+#include <type_traits>
+#include "c2m_std.h"

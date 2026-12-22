@@ -67,7 +67,7 @@ class HostWriter:
             elif it.kind == "var":
                 if not check and any("attribute(shared)" in c.attrs for c in it.cursors):
                     self._drop(it.file, it.start, it.end)
-        for f in unit._project:
+        for f in unit.files:
             self._launches(f)
             if check:
                 self._shared_for_cpu(f)
