@@ -8,7 +8,8 @@ import os
 import re
 
 from . import clang
-from .lexer import Edits, Macro, Source, expand_macros
+from .lexer import Edits, Macro, Source, expand_macros, lex
+from .shapes import Key, Shape, key_in, shape_in, spaces_in, suffix
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 PARSE_ARGS = ["-x", "cuda", "--cuda-host-only", "-nocudainc", "-nocudalib", "-DC2M_PARSE", "-D__CUDACC__=1", "-D__NVCC__=1", "-D__CUDA_ARCH__=900",
@@ -63,6 +64,21 @@ def strip(t):
     return t
 
 
+def record_of(t):
+    """the struct a type leads to: View for `const View* const&`"""
+    t = strip(t)
+    while t.is_pointer:
+        t = strip(t.pointee)
+    if not t.is_record:
+        return None
+    return t.decl if t.decl.definition.null else t.decl.definition
+
+
+def own_fields(d):
+    """the fields of a struct, without those of its bases"""
+    return d.type.fields or [k for k in d.kids if k.kind == "FieldDecl"]
+
+
 def is_vector(t):
     return bool(VECTOR.match(strip(t).spelling))
 
@@ -100,8 +116,9 @@ class Function:
 class Variant:
     """one printed version of a function: a choice of memory spaces"""
 
-    def __init__(self, fn, spaces, this):
+    def __init__(self, fn, spaces, this, shape=None):
         self.fn, self.spaces, self.this = fn, spaces, this
+        self.shape = shape          # for methods of a struct that exists in several versions: which one
         self.edits = Edits()
         self.hidden = []            # ("builtin", name) | ("global", loc) | ("shared", loc)
         self.calls = []             # (function holding the call, offset of "(", callee variant, has arguments)
@@ -353,20 +370,39 @@ class Unit:
 
     # ---------------------------------------------------------------- the analysis
     def _solve(self):
+        self._record_fields = {}
+        self.clashes = set()                    # fields that point to different memory in different values
+        while True:
+            known = len(self.clashes)
+            self.fields, self.field_at, self.wide, self._split, self.shape_names = {}, {}, {}, {}, {}
+            self._settle()
+            if len(self.clashes) == known:
+                break
+        self._reach()
+
+    def _settle(self):
+        for k in self.kernels:                  # what the host hands over points to device memory
+            for p in k.args:
+                self._from_host(p.type)
         for _ in range(8):
             self.contexts, self.conflicts, self.changed = {}, [], False
             for f in self.functions.values():
                 f.variants = {}
             self.roots = []
             for k in self.kernels:
-                spaces = tuple(("device",) * param_levels(p) for p in k.args)
-                self.roots.append(self.analyze(k, spaces, None))
+                spaces = []
+                for p in k.args:
+                    shape = self.shape(p.type)
+                    spaces.append(("device",) * param_levels(p) + ((shape.everywhere("device").key(True),) if shape else ()))
+                self.roots.append(self.analyze(k, tuple(spaces), None))
             if not self.changed:
                 blank = [lv for lv in self.fields.values() if None in lv]
                 if not blank:
                     break
                 for lv in blank:                # never assigned on the GPU, so the host filled it in
                     lv[:] = [x or "device" for x in lv]
+
+    def _reach(self):
         # what each variant needs from its kernel, through calls
         for _ in range(50):
             grew = False
@@ -396,15 +432,15 @@ class Unit:
         for f in self.functions.values():
             f.variants = {k: v for k, v in f.variants.items() if id(v) in seen}
 
-    def analyze(self, cursor, spaces, this):
-        key = (cursor.usr, spaces, this)
+    def analyze(self, cursor, spaces, this, shape=None):
+        key = (cursor.usr, spaces, this, shape)
         cx = self.contexts.get(key)
         if cx is None:
             fn = self.function(cursor)
-            vkey = (spaces, this)
+            vkey = (spaces, this, shape)
             if vkey not in fn.variants:
-                fn.variants[vkey] = Variant(fn, spaces, this)
-            cx = self.contexts[key] = Flow(self, fn, fn.variants[vkey], cursor, spaces, this)
+                fn.variants[vkey] = Variant(fn, spaces, this, shape)
+            cx = self.contexts[key] = Flow(self, fn, fn.variants[vkey], cursor, spaces, this, shape)
             cx.run()
         return cx
 
@@ -433,7 +469,105 @@ class Unit:
         loc = cursor.location[:2]
         if loc not in self.fields:
             self.fields[loc] = [None] * levels_of(cursor.type)
+            self.field_at[id(self.fields[loc])] = loc
         return self.fields[loc]
+
+    # ---------------------------------------------------------------- structs used with several kinds of memory
+    def record_fields(self, d):
+        """its fields, those of its bases first"""
+        u = d.usr
+        if u not in self._record_fields:
+            out = self._record_fields[u] = []
+            t = d.template
+            for k in (d if t.null or d.kids else t if t.definition.null else t.definition).kids:
+                b = record_of(k.type) if k.kind == "C++ base class specifier" else None
+                if b is not None:
+                    out += self.record_fields(b)
+            out += own_fields(d)
+        return self._record_fields[u]
+
+    def is_split(self, d, path=()):
+        """does this struct, or one inside it, need several versions?"""
+        if not self.clashes or d is None or not self.is_project(d.location[0]):
+            return False
+        u = d.usr
+        if u in self._split or u in path:
+            return self._split.get(u, False)
+        out = any(f.location[:2] in self.clashes or self.is_split(record_of(f.type), path + (u,)) for f in self.record_fields(d))
+        if out or not path:
+            self._split[u] = out
+        return out
+
+    def blank(self, t, path=None):
+        """the spaces of a type's pointers, all unknown, and the Shape of the struct behind them if it needs one"""
+        shape = self.shape(t, path)
+        return [None] * levels_of(t) + ([shape] if shape else [])
+
+    def shape(self, t, path=None):
+        d = record_of(t)
+        return self.shape_of(d, path) if self.is_split(d) else None
+
+    def shape_of(self, d, path=None):
+        path = path or {}
+        u = d.usr
+        if u in path:
+            return path[u]
+        s = Shape(d)
+        for f in self.record_fields(d):
+            lv = self.blank(f.type, dict(path, **{u: s}))
+            if lv:
+                s.fields[f.location[:2]] = lv
+        return s
+
+    def opened(self, levels, t):
+        """spaces with a Key at the end, as something that can change again"""
+        k = key_in(levels)
+        return list(levels) if k is None else list(levels[:-1]) + [self.shape_of(k.decl).fill(k)]
+
+    def part(self, shape, d):
+        """the same value seen as one of its base classes"""
+        if shape is None or shape.decl.usr == d.usr:
+            return shape
+        want = [f.location[:2] for f in self.record_fields(d)]
+        return Shape(d, {f: shape.fields[f] for f in want if f in shape.fields}, shape.wide)
+
+    def wide_shape(self, v):
+        """the struct in a file-scope or shared variable"""
+        loc = v.location[:2]
+        if loc not in self.wide:
+            s = self.wide[loc] = self.shape(v.type)
+            if s and "attribute(shared)" not in v.attrs:
+                s.everywhere("device")
+            for x in s.nested() if s else ():
+                x.wide = True
+        return self.wide[loc]
+
+    def _from_host(self, t, path=()):
+        d = record_of(t)
+        if d is None or not self.is_project(d.location[0]) or d.usr in path or self.is_split(d):
+            return
+        for f in self.record_fields(d):
+            lv = self.field(f)
+            lv[:] = ["device"] * len(lv)
+            self._from_host(f.type, path + (d.usr,))
+
+    def record_names(self, d):
+        """`typedef struct Span_ {...} Span;` has two"""
+        it = self.item_at(d.location[:2])
+        names = [d.name.split("<")[0]] + [c.name for c in (it.cursors if it else ()) if c.kind == "TypedefDecl" and not levels_of(c.type)]
+        return [n for n in names if re.match(r"\w+$", n)]
+
+    def new_names(self, key):
+        """the names of the version of a struct that fits, if they differ from the original ones"""
+        x = suffix(key)
+        names = {n: n + x for n in self.record_names(key.decl)} if x else {}
+        for n in names.values():
+            self.shape_names[n] = key
+        return names
+
+    def with_names(self, text, key):
+        names = self.new_names(key) if key else {}
+        return re.sub(r"\w+", lambda m: names.get(m.group(), m.group()), text) if names else text
 
     def by_value(self, fn, i, p):
         """small const references become plain values: simpler code and no memory space to choose"""
@@ -451,15 +585,16 @@ ASSIGN_KINDS = ("BinaryOperator", "CompoundAssignOperator")
 class Flow:
     """one function, one instantiation, one combination of memory spaces"""
 
-    def __init__(self, unit, fn, variant, cursor, spaces, this):
+    def __init__(self, unit, fn, variant, cursor, spaces, this, shape=None):
         self.unit, self.fn, self.variant, self.cursor, self.this = unit, fn, variant, cursor, this
-        self.vars, self.shared, self.params = {}, {}, {}
-        self.ret = [None] * levels_of(cursor.result) if cursor.kind != "CXXConstructor" else []
+        self.vars, self.shared, self.params, self.temps = {}, {}, {}, {}
+        self.shape = unit.shape_of(shape.decl).fill(shape) if shape is not None else None      # of *this
+        self.ret = unit.blank(cursor.result) if cursor.kind != "CXXConstructor" else []
         self.ret_ref = cursor.kind != "CXXConstructor" and cursor.result.is_reference
         self.ret_locs, self.int_double, self.callee = [], [], None
         self.running = False
         for i, p in enumerate(cursor.args):
-            lv = list(spaces[i])
+            lv = unit.opened(spaces[i], p.type)
             byval = not fn.kernel and unit.by_value(fn, i, p)
             self.params[p.location[:2]] = (i, p, byval)
             self.vars[p.location[:2]] = lv
@@ -499,7 +634,7 @@ class Flow:
             f, _o, line = self.int_double[0].start
             v.diags.append(("C2M010", (f or self.fn.file, line), self.fn.name))
         v.flags |= self.flags
-        v.ret = self.ret
+        v.ret = [x.key(True) if isinstance(x, Shape) else x for x in self.ret]
         v.ret_by_value = self.ret_ref and self.cursor.result.canonical.pointee.const and (self.ret[0] in (None, "thread"))
         for h in self.hidden:
             v.need(h)
@@ -524,16 +659,78 @@ class Flow:
         return f, o
 
     def flow(self, target, source, cursor):
+        a, b = shape_in(target), shape_in(source)
+        if a and b:
+            self.agree(a, b, cursor)
         for i in range(min(len(target), len(source))):
-            if source[i] is None or target[i] == source[i]:
+            if source[i] is None or target[i] == source[i] or isinstance(target[i], Shape) or isinstance(source[i], Shape):
                 continue
             if target[i] is None:
                 target[i] = source[i]
                 self.changed = True
-                if any(target is x for x in self.unit.fields.values()):
+                if id(target) in self.unit.field_at:
                     self.unit.changed = True
-            elif self.settled:
-                self.diag("C2M103", cursor, "%s memory and %s memory" % (target[i], source[i]))
+            else:
+                if id(target) in self.unit.field_at:
+                    self.unit.clashes.add(self.unit.field_at[id(target)])
+                if self.settled:
+                    self.diag("C2M103", cursor, "%s memory and %s memory" % (target[i], source[i]))
+
+    def agree(self, a, b, cursor, back=True, path=()):
+        """two struct values that are the same type in Metal: what is known about one holds for the other"""
+        if a is b or any(a is x and b is y for x, y in path):
+            return
+        path += ((a, b),)
+        for f, la in a.fields.items():
+            lb = b.fields.get(f)
+            for i in range(min(len(la), len(lb or ()))):
+                x, y = la[i], lb[i]
+                if isinstance(x, Shape) and isinstance(y, Shape):
+                    self.agree(x, y, cursor, back, path)
+                elif x == y:
+                    continue
+                elif x is None or y is None:
+                    if y is None and not back:
+                        continue
+                    into, s = (la, a) if x is None else (lb, b)
+                    into[i] = x or y
+                    self.changed |= not s.loose
+                    self.unit.changed |= s.wide
+                elif self.settled:
+                    self.diag("C2M103", cursor, "a pointer inside %s: %s memory and %s memory" % (a.decl.name.split("<")[0], x, y))
+
+    def temp(self, e, d=None):
+        """the struct an expression makes, remembered from one round to the next"""
+        d = d or record_of(e.type)
+        if not self.unit.is_split(d):
+            return None
+        k = (e.start[:2], e.end[1], e.kind)
+        if k not in self.temps:
+            self.temps[k] = self.unit.shape_of(d)
+        return self.temps[k]
+
+    def value(self, e):
+        """unknown spaces for the type of an expression"""
+        s = self.temp(e)
+        return [None] * levels_of(e.type) + ([s] if s else [])
+
+    def retype(self, file, start, stop, key):
+        """a struct that exists in several versions: write the name of the right one"""
+        if isinstance(key, Shape):
+            key = key.key(True)
+        names = self.unit.new_names(key) if key is not None else {}
+        if not names or not self.unit.is_project(file):
+            return
+        toks = [t for t in self.unit.src(file).between(start, stop) if t.kind == "ident"]
+        found = False
+        for t in toks:
+            if t.text in names:
+                self.edit(file, t.start, t.end, names[t.text])
+                found = True
+        for t in toks if not found else ():     # using Floats = View<float>; Floats v;
+            full = self.unit.alias_text(t.text, key)
+            if full:
+                self.edit(file, t.start, t.end, full)
 
     def _note_type(self, t):
         t = strip(t)
@@ -557,6 +754,7 @@ class Flow:
         m = len(stars) + (1 if array else 0)
         if not m or not levels or any(t.text in ("__shared__", "__constant__") for t in src.between(start, stop)):
             return False
+        levels = spaces_in(levels)
         lv = [(levels[i] if i < len(levels) else None) or "device" for i in range(m)]
         hidden = self.macro_at(file, start)
         if hidden and not self._is_attribute_macro(hidden) and Macro(src_text(self.unit, hidden)).params is not None:
@@ -592,11 +790,16 @@ class Flow:
                 lv = self.variant.spaces[i][1:]
             else:
                 lv = self.variant.spaces[i]
-            if lv:
+            if spaces_in(lv):
                 arr = src.next(loc + len(p.name))
                 self.place(f, s, loc, list(lv), bool(arr and arr.text == "[" and arr.start < e))
+            self.retype(f, s, loc, key_in(lv))
         name = cursor.location[1]
         s = self.type_start(cursor)
+        owner = self.owner_start(cursor)
+        self.retype(f, owner, name, self.variant.shape)
+        if cursor.kind not in ("CXXConstructor", "CXXConversion"):
+            self.retype(f, s, owner, key_in(self.variant.ret))
         if cursor.kind not in ("CXXConstructor", "CXXConversion") and self.variant.ret:
             if getattr(self.variant, "ret_by_value", False):
                 amp = [t for t in src.between(s, name) if t.text == "&"]
@@ -606,6 +809,25 @@ class Flow:
                     self.place(f, s, name, self.variant.ret[1:])
             else:
                 self.place(f, s, name, self.variant.ret)
+
+    def owner_start(self, cursor):
+        """where `Span::` or `View<T>::` begins, in a method defined outside its struct"""
+        src = self.unit.src(cursor.start[0])
+        at = cursor.location[1]
+        toks = [t for t in src.between(cursor.start[1], at) if t.kind != "comment"]
+        i = len(toks)
+        while i >= 2 and toks[i - 1].text == "::":
+            i -= 1
+            if toks[i - 1].text == ">":
+                depth = 0
+                while i > 0:
+                    i -= 1
+                    depth += (toks[i].text == ">") - (toks[i].text == "<")
+                    if not depth:
+                        break
+            i -= 1
+            at = toks[i].start
+        return at
 
     def type_start(self, cursor):
         """first token of the return type"""
@@ -748,7 +970,7 @@ class Flow:
         return (None, [])
 
     def _CXXThisExpr(self, e):
-        return (None, [self.this])
+        return (None, [self.this] + ([self.shape] if self.shape else []))
 
     def _DeclStmt(self, e):
         vs = [k for k in e.kids if k.kind == "VarDecl"]
@@ -760,12 +982,16 @@ class Flow:
         infos = []
         for v in vs:
             infos.append(self._var(v))
-        if not vs:
-            return (None, [])
+        if vs:
+            self._declarators(vs, infos)
+        return (None, [])
+
+    def _declarators(self, vs, infos):
+        """variables or fields declared together, and the spaces of each"""
         f, start = vs[0].start[:2]
         src = self.unit.src(f) if self.unit.is_project(f) else None
         if not src:
-            return (None, [])
+            return
         lines = [(v, lv) for v, lv in zip(vs, infos)]
 
         def stars(v, lo):
@@ -774,7 +1000,8 @@ class Flow:
             v, lv = lines[0]
             if lv:
                 self.place(f, start, v.location[1], lv)
-            return (None, [])
+                self.retype(f, start, v.location[1], shape_in(lv))
+            return
         # several variables in one statement: pointers in different memory, or mixed with plain values, need splitting
         commas = []
         for a, b in zip(vs, vs[1:]):
@@ -792,22 +1019,26 @@ class Flow:
         want = []
         for i, (v, lv) in enumerate(lines):
             n = len(stars(v, base_end if i == 0 else commas[i - 1].end))
-            want.append((lv[n - 1] or "device") if n and len(lv) >= n else None)
+            want.append(((lv[n - 1] or "device") if n and len(spaces_in(lv)) >= n else None, shape_in(lv) and shape_in(lv).key(True)))
+        if want[0][0]:
+            self.edit(f, start, start, want[0][0] + " ")
+        self.retype(f, start, base_end, want[0][1])
         if len(set(want)) == 1:
-            if want[0]:
-                self.edit(f, start, start, want[0] + " ")
-            return (None, [])
-        if want[0]:
-            self.edit(f, start, start, want[0] + " ")
+            return
         for i, t in enumerate(commas):
-            self.edit(f, t.start, t.end, "; " + ((want[i + 1] + " ") if want[i + 1] else "") + self.unit.retoken(base))
-        return (None, [])
+            space, key = want[i + 1]
+            words = "".join(x if j % 2 == 0 else self.unit.new_names(key).get(x) or self.unit.alias_text(x, key) or x for j, x in enumerate(re.split(r"(\w+)", base))) if key else base
+            self.edit(f, t.start, t.end, "; " + (space + " " if space else "") + self.unit.retoken(words))
+        return
 
     def _var(self, v):
         loc = v.location[:2]
         t = v.type
         attrs = v.attrs
-        lv = self.vars.setdefault(loc, [None] * levels_of(t))
+        if loc not in self.vars:
+            wide = self.unit.wide_shape(v) if "attribute(shared)" in attrs else None
+            self.vars[loc] = [None] * levels_of(t) + [wide] if wide else self.unit.blank(t)
+        lv = self.vars[loc]
         self._note_type(t)
         if "attribute(shared)" in attrs:
             self.shared[loc] = v
@@ -817,7 +1048,9 @@ class Flow:
                 f, s, _ = v.start
                 end = self.unit.src(f).next(v.end[1], ";")
                 self.edit(f, s, end.end if end else v.end[1], "")
-            elif v.is_static:
+            else:
+                self.retype(v.start[0], v.start[1], v.location[1], shape_in(lv))
+            if v.is_static and self.fn.kernel and not self._nested(v) and t.canonical.kind != 114:
                 f, s, _ = v.start
                 tok = self.unit.src(f).next(s, "static")
                 if tok and tok.start < v.location[1]:
@@ -923,39 +1156,42 @@ class Flow:
     def _global_space(self, r, e):
         loc, attrs = r.location[:2], r.attrs
         n = levels_of(r.type)
+        shape = [self.unit.wide_shape(r)] if self.unit.shape(r.type) else []
         self._note_type(r.type)
         if "attribute(shared)" in attrs:
             self._hidden(("shared", loc), r)
-            return ("threadgroup", ["device"] * n)
+            return ("threadgroup", ["device"] * n + shape)
         if "attribute(constant)" in attrs:
             d = r.definition if not r.definition.null else r
             fixed = d.name not in self.unit.written and self.unit_has_init(d)
             if not fixed:
                 self._hidden(("global", loc), r)
-            return ("constant", ["device"] * n)
+            return ("constant", ["device"] * n + shape)
         if "attribute(device)" in attrs or "attribute(managed)" in attrs:
             if r.type.const or (r.type.is_array and r.type.element.canonical.const):
-                return ("constant", ["device"] * n)
+                return ("constant", ["device"] * n + shape)
             self._hidden(("global", loc), r)
-            return ("device", ["device"] * n)
-        return ("constant", ["constant"] * n)
+            return ("device", ["device"] * n + shape)
+        return ("constant", ["constant"] * n + shape)
 
     def unit_has_init(self, v):
         f = v.start[0]
         return any(t.text in ("=", "{") for t in self.unit.src(f).between(v.location[1], v.end[1]))
 
+    def _object(self, e):
+        """what a member is taken from: where it is, and its Shape if it has one"""
+        kids = [k for k in e.kids if k.kind not in ("TypeRef", "TemplateRef", "NamespaceRef")]
+        if not kids:
+            return self.this, self.shape
+        k = kids[0]
+        loc, lv = self.ev(k)
+        if k.type.is_pointer:
+            loc = (spaces_in(lv) or [None])[0]
+        return loc, shape_in(lv)
+
     def _MemberRefExpr(self, e):
         r = e.referenced
-        kids = [k for k in e.kids if k.kind not in ("TypeRef", "TemplateRef", "NamespaceRef")]
-        if kids:
-            k = kids[0]
-            loc, lv = self.ev(k)
-            if k.type.is_pointer:
-                base = lv[0] if lv else None
-            else:
-                base = loc
-        else:
-            base = self.this
+        base, shape = self._object(e)
         if r.kind == "VarDecl":
             return self._global(r, e) if self.unit.is_project(r.location[0]) else (None, [])
         if r.kind != "FieldDecl":
@@ -963,10 +1199,16 @@ class Flow:
         if not self.unit.is_project(r.location[0]):
             return (base, [])
         self._note_type(r.type)
-        fl = self.unit.field(r)
+        fl = self._field(shape or self.temp(e, r.parent), r)
         if r.type.is_reference:
             return (fl[0], fl[1:])
         return (base, fl)
+
+    def _field(self, shape, r):
+        """the spaces of a field: of this value, or of every value if the struct needs only one version"""
+        if shape is None:
+            return self.unit.field(r)
+        return shape.fields.get(r.location[:2]) or self.unit.blank(r.type)
 
     def _ArraySubscriptExpr(self, e):
         a, b = e.kids[0], e.kids[-1]
@@ -1058,24 +1300,28 @@ class Flow:
             va, la = [la] + list(va), None
         if b.type.is_array and e.type.is_pointer:
             vb, lb = [lb] + list(vb), None
-        out = []
+        out, sa, sb = [], shape_in(va), shape_in(vb)
+        if sa and sb:
+            self.agree(sa, sb, e)
+        va, vb = spaces_in(va), spaces_in(vb)
         for i in range(max(len(va), len(vb))):
             x, y = va[i] if i < len(va) else None, vb[i] if i < len(vb) else None
             if x and y and x != y and self.settled:
                 self.diag("C2M103", e, "%s memory or %s memory, depending on a condition" % (x, y))
             out.append(x or y)
-        return (la or lb, out)
+        return (la or lb, out + ([sa or sb] if sa or sb else []))
 
     def _InitListExpr(self, e):
         t = e.type.canonical
         if t.is_record and self.unit.is_project(t.decl.location[0]):
             d = t.decl.definition if not t.decl.definition.null else t.decl
-            fields = [k for k in d.kids if k.kind == "FieldDecl"]
+            fields = own_fields(d)
+            shape = self.temp(e, d)
             for fc, k in zip(fields, e.kids):
-                self.flow(self.unit.field(fc), self.rvalue(k), e)
+                self.flow(self._field(shape, fc), self.rvalue(k), e)
             for k in e.kids[len(fields):]:
                 self.ev(k)
-            return (None, [])
+            return (None, [shape] if shape else [])
         out = []
         for k in e.kids:
             out = self.rvalue(k) or out
@@ -1087,15 +1333,22 @@ class Flow:
         kids = [k for k in e.kids if k.kind not in ("TypeRef", "TemplateRef", "NamespaceRef")]
         self._note_type(t)
         if not kids:
-            return (None, [None] * n)
+            return (None, self.value(e))
         k = kids[-1]
         loc, lv = self.ev(k)
+        shape = shape_in(lv)
+        if self.unit.is_split(record_of(t)):
+            if not shape or shape.decl.usr != record_of(t).usr:
+                shape = self.temp(e)
+        else:
+            shape = None
+        lv = spaces_in(lv)
         if k.type.is_array:
             lv = [loc] + list(lv)
         if t.is_reference:
             lv = [loc] + list(lv)
         if not n:
-            return (None, [])
+            return (None, [shape] if shape else [])
         out = [(lv[i] if i < len(lv) else None) for i in range(n)]
         if not lv and self._peel(k).kind not in ("IntegerLiteral", "CXXNullPtrLiteralExpr"):
             out[0] = out[0] or "device"            # an integer turned into a pointer can only have come from device memory
@@ -1106,6 +1359,7 @@ class Flow:
                 o = src.next(s)
                 if o and o.text == "(" and o.start == s and not (n and self.macro_at(f, s)):
                     self.place(f, o.end, src.match(o.start) - 1, out)
+                    self.retype(f, o.end, src.match(o.start) - 1, shape)
                 elif n:
                     self.in_macro.append((True, o.text if o else ""))
             elif n and not src.text.startswith(("reinterpret_cast", "static_cast", "const_cast"), s):
@@ -1123,6 +1377,8 @@ class Flow:
                             break
                 if end:
                     self.place(f, o.end, end, out)
+                    self.retype(f, o.end, end, shape)
+        out += [shape] if shape else []
         if t.is_reference:
             return (out[0], out[1:])
         return (None, out)
@@ -1131,7 +1387,16 @@ class Flow:
 
     def _CXXFunctionalCastExpr(self, e):
         self._note_type(e.type)
-        return self._through(e)
+        out = self._through(e)
+        self._named_here(e, shape_in(out[1]))
+        return out
+
+    def _named_here(self, e, shape):
+        """Span{p, n} or Span(p, n): the type's name begins the expression"""
+        f, s = self.spot(e)
+        if shape and self.unit.is_project(f):
+            stop = next((t.start for t in self.unit.src(f).between(s, e.end[1]) if t.text in ("(", "{")), s)
+            self.retype(f, s, stop, shape)
 
     def _ReturnStmt(self, e):
         if not e.kids:
@@ -1156,9 +1421,10 @@ class Flow:
     def _lambda(self, e):
         for k in e.kids:
             if k.kind == "ParmDecl":
-                lv = self.vars.setdefault(k.location[:2], [None] * levels_of(k.type))
+                lv = self.vars.setdefault(k.location[:2], self.unit.blank(k.type))
                 if lv and k.start[0]:
                     self.place(k.start[0], k.start[1], k.location[1], lv)
+                    self.retype(k.start[0], k.start[1], k.location[1], shape_in(lv))
             else:
                 self.ev(k)
         return (None, [])
@@ -1192,8 +1458,8 @@ class Flow:
         for a, b in zip(ks, ks[1:]):
             if a.kind == "MemberRef" and a.referenced.kind == "FieldDecl" and self.unit.is_project(a.referenced.location[0]):
                 r = a.referenced
-                if levels_of(r.type):
-                    self.flow(self.unit.field(r), self.rvalue(b), b)
+                if self.unit.blank(r.type):
+                    self.flow(self._field(self.shape, r), self.rvalue(b), b)
 
     # -------------------------------------------------- calls
     def _rename(self, e, r):
@@ -1216,18 +1482,26 @@ class Flow:
         if r.null or r.kind not in FUNCS:
             for k in e.kids:
                 self.ev(k)
-            return (None, [None] * levels_of(e.type))
+            return (None, self.value(e))
         d = r.definition
         name = r.name.split("<")[0]
         project = self.unit.is_project((d if not d.null else r).location[0])
         if not project:
             return self._library_call(e, r, name, args)
-        if d.null or (not any(k.kind == "CompoundStmt" for k in d.kids)):
-            for a in args:
-                self.ev(a)
-            if d.null and r.kind != "CXXConstructor":
+        w = r if d.null else d
+        implicit = w.parent.kind in RECORDS and w.location[:2] == w.parent.location[:2]     # the compiler's own copy, assignment...
+        if implicit or d.null or (not any(k.kind == "CompoundStmt" for k in d.kids)):
+            seen = [self.ev(a) for a in args]
+            shapes = [x for x in (shape_in(lv) for _loc, lv in seen) if x]
+            if d.null and r.kind != "CXXConstructor" and not implicit:
                 self.diag("C2M112", e, "%s is declared here but defined in another file" % name)
-            return (None, [None] * levels_of(e.type))
+            if name == "operator=" and len(shapes) == 2:
+                self.agree(shapes[0], shapes[1], e)
+            if shapes and (name == "operator=" or (r.kind == "CXXConstructor" and len(args) == 1)):
+                return (seen[0][0], [self.unit.part(shapes[0], record_of(e.type))])
+            made = self.value(e)
+            self._named_here(e, shape_in(made))
+            return (None, made)
         if "attribute(global)" in d.attrs:
             self.diag("C2M107", e, "launch of %s" % name)
             return (None, [])
@@ -1238,22 +1512,28 @@ class Flow:
         if d.is_virtual:
             self.diag("C2M102", e, name)
         # the object a method is called on
-        this, head = None, (e.kids[0] if e.kids else None)
+        this, shape, head = None, None, (e.kids[0] if e.kids else None)
         method = d.kind in ("CXXMethod", "CXXConversion") and not d.is_static_method
         if method:
             if name.startswith("operator") and (len(args) == len(d.args) + 1):
                 obj, args = args[0], args[1:]
                 loc, lv = self.ev(obj)
-                this = loc
+                this, shape = loc, shape_in(lv)
             else:
                 m = self._peel(head) if head is not None else None
                 if m is not None and m.kind == "MemberRefExpr":
-                    this = self._MemberRefExpr(m)[0]
+                    this, shape = self._object(m)
                 elif head is not None:
-                    this = self.ev(head)[0]
+                    this, lv = self.ev(head)
+                    shape = shape_in(lv)
             this = this or "thread"
+            if self.unit.is_split(d.parent):
+                shape = self.unit.part(shape or self.temp(e, d.parent), d.parent)
+            else:
+                shape = None
         elif d.kind == "CXXConstructor":
-            this = "thread"
+            this, shape = "thread", self.temp(e, d.parent)
+            self._named_here(e, shape)
         elif head is not None and head not in args:
             self.callee = self._peel(head).start[:2]
             self.ev(head)
@@ -1261,11 +1541,12 @@ class Flow:
         params = d.args
         for p in params:
             self._note_type(p.type)             # helper(0.1) must hand over all the digits if helper takes a double
-        spaces, ready = [], True
+        spaces, ready, handed = [], True, []
         for i, p in enumerate(params):
             n = param_levels(p)
             if i >= len(args):
-                spaces.append(("thread",) * n)
+                s = self.unit.shape(p.type)
+                spaces.append(("thread",) * n + ((s.key(True),) if s else ()))
                 continue
             a = args[i]
             if p.type.is_reference:
@@ -1279,19 +1560,30 @@ class Flow:
                         self.diag("C2M113", a, "%s(...)" % name)
             else:
                 got = self.rvalue(a)
+            given = shape_in(got)
+            got = spaces_in(got)
             got = [(got[j] if j < len(got) else None) for j in range(n)]
             if None in got:
                 if not self.settled:
                     ready = False
                 got = [g or "device" for g in got]
+            if self.unit.is_split(record_of(p.type)):
+                given = self.unit.part(given or self.temp(a, record_of(p.type)), record_of(p.type))
+                handed.append((p.location[:2], given))
+                got.append(given.key(self.settled))
             spaces.append(tuple(got))
         for a in args[len(params):]:
             self.ev(a)
         self._note_type(e.type)
         nret = levels_of(e.type) + (1 if d.kind != "CXXConstructor" and d.result.is_reference else 0)
         if not ready:
-            return (None, [None] * nret)
-        cx = self.unit.analyze(d, tuple(spaces), this)
+            made = shape or self.temp(e) if d.kind == "CXXConstructor" else self.temp(e)
+            return (None, [None] * nret + ([made] if made else []))
+        cx = self.unit.analyze(d, tuple(spaces), this, shape.key(self.settled) if shape else None)
+        for loc, given in handed:               # what it stored through its arguments and through `this`
+            self.agree(given, shape_in(cx.vars[loc]), e, back=False)
+        if shape:
+            self.agree(shape, cx.shape, e, back=False)
         if cx.running:
             self.diag("C2M118", e, name)
         paren = None
@@ -1317,11 +1609,16 @@ class Flow:
             if t and t.text == "(":
                 paren = (f, t.end)
         self.calls.append((self.fn, paren, cx, bool(params) and src.next(paren[1]).text != ")" if paren else False))
-        cx_ret = cx.ret
+        cx_ret = spaces_in(cx.ret)
+        if shape_in(cx.ret):
+            made = self.unit.shape_of(shape_in(cx.ret).decl).fill(shape_in(cx.ret).key(self.settled))
+            for x in made.nested():
+                x.loose = True
+            cx_ret.append(made)
         if d.kind != "CXXConstructor" and d.result.is_reference:
             return (cx_ret[0] or "thread", list(cx_ret[1:]))
         if d.kind == "CXXConstructor":
-            return ("thread", [])
+            return ("thread", [shape] if shape else [])
         return (None, list(cx_ret))
 
     def _vector_operator(self, e, d, name, args):
@@ -1389,14 +1686,14 @@ class Flow:
             self.ev(head)
         for a in args:
             lvs.append(self.rvalue(a) if (a.type.is_pointer or a.type.is_array) else self.ev(a)[1])
-        for a in args:                          # functors handed to the kit's own templates, such as cub's Reduce
+        for a, got in zip(args, lvs):           # functors handed to the kit's own templates, such as cub's Reduce
             t = strip(a.type)
             if t.is_record and self.unit.is_project(t.decl.location[0]):
                 d = t.decl if t.decl.definition.null else t.decl.definition
                 for k in d.kids:
                     if k.kind == "CXXMethod" and k.name.startswith("operator()"):
                         m = k if k.definition.null else k.definition
-                        self.calls.append((self.fn, None, self.unit.analyze(m, tuple(("thread",) * param_levels(p) for p in m.args), "thread"), False))
+                        self.calls.append((self.fn, None, self.unit.analyze(m, tuple(("thread",) * param_levels(p) for p in m.args), "thread", shape_in(got).key(self.settled) if shape_in(got) else None), False))
         if name in WARP_FUNCS:
             self.flags.add("warp")
             if name in LANE_FUNCS:
@@ -1449,10 +1746,13 @@ class Flow:
         if "/c++/" in f and name not in STD_OK and not name.startswith("__builtin") and r.kind in FUNCS and r.kind != "CXXConstructor":
             self.diag("C2M108", e, "std::%s" % name)
         n = levels_of(e.type)
+        made = []
+        if self.unit.is_split(record_of(e.type)):
+            made = [next((shape_in(l) for l in lvs if shape_in(l) and shape_in(l).decl.usr == record_of(e.type).usr), None) or self.temp(e)]
         if n and lvs:
-            first = next((l for l in lvs if l), [])
-            return (None, [(first[i] if i < len(first) else None) for i in range(n)])
-        return ("thread" if r.kind != "CXXConstructor" and not r.null and r.result.is_reference else None, [None] * n)
+            first = spaces_in(next((l for l in lvs if l), []))
+            return (None, [(first[i] if i < len(first) else None) for i in range(n)] + made)
+        return ("thread" if r.kind != "CXXConstructor" and not r.null and r.result.is_reference else None, [None] * n + made)
 
 
 STD_OK = {"abs", "fabs", "sqrt", "exp", "log", "sin", "cos", "tan", "tanh", "pow", "floor", "ceil", "round", "fmod", "min", "max", "swap", "isnan", "isinf", "isfinite", "atan2",

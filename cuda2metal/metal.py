@@ -3,8 +3,9 @@ import os
 import re
 import struct
 
-from .analyze import (BUILTIN_VARS, FUNCS, HERE, OPERATORS, RECORDS, Flow, Unit, is_scalar, is_vector, levels_of, param_levels, strip)
+from .analyze import (BUILTIN_VARS, FUNCS, HERE, OPERATORS, RECORDS, Flow, Unit, is_scalar, is_vector, levels_of, param_levels, record_of, strip)
 from .lexer import Edits, Source, lex
+from .shapes import Key, key_in, spaces_in, suffix
 
 ATTRIBUTES = {"__device__", "__host__", "__global__", "__forceinline__", "__noinline__", "__cdecl", "noexcept", "register", "__inline", "__managed__", "_Noreturn"}
 TYPES3 = {t + "3": "packed_" + t + "3" for t in ("char", "uchar", "short", "ushort", "int", "uint", "long", "ulong", "float", "half")}
@@ -305,6 +306,9 @@ class MetalUnit(Unit):
         name = name or cursor.name
         name = self.safe(name)
         base = self.type_text(t)
+        wide = self.wide.get(cursor.location[:2])
+        if wide:
+            base = self.with_names(base, wide.key(True))
         if space == "constant":
             base = re.sub(r"^const ", "", base)
         if t.is_pointer:
@@ -377,6 +381,11 @@ class MetalUnit(Unit):
             if (o, o, text) not in [(a, b, t) for a, b, _, t in e.items]:
                 e.insert(o, text, first=True)
 
+    def memory_of(self, v):
+        """for the report: which kinds of memory this version of a function is for"""
+        names = [x if isinstance(x, str) else self.with_names(x.decl.name.split("<")[0], x) for s in v.spaces for x in s if x]
+        return "/".join(names) or v.this or ""
+
     def kernel_of(self, v):
         return v.fn.name if v.fn.kernel else None
 
@@ -397,6 +406,8 @@ class MetalUnit(Unit):
         name = cursor.name.split("<")[0]
         at = cursor.location[1]
         new = self.operator_name(cursor) if (name.startswith("operator") and v.fn.loc in self.vec_ops and not self.vec_ops[v.fn.loc]) else self.renamed(cursor) if not v.fn.is_method else None
+        if v.fn.is_ctor and v.shape:
+            new = self.new_names(v.shape).get(name)
         if new:
             end = at + len(name) if src.text[at:at + len(name)] == name else src.next(at, "(").start
             e.replace(at, end, new)
@@ -456,9 +467,9 @@ class MetalUnit(Unit):
         body = [k for k in cursor.kids if k.kind == "CompoundStmt"]
         return self.render(f, s, body[0].start[1] if body else end, e).rstrip() + ";"
 
-    def variants_in_order(self, fn):
+    def variants_in_order(self, fn, only=lambda v: True):
         out, seen = [], set()
-        for v in fn.variants.values():
+        for v in filter(only, fn.variants.values()):
             t = self.function_text(v)
             if t not in seen:
                 seen.add(t)
@@ -696,8 +707,30 @@ class MetalUnit(Unit):
         return self._kernel_names.get(fn.loc) or self.renamed(fn.cursor) or fn.name
 
     # ---------------------------------------------------------------- types and variables
-    def record_text(self, it):
+    def alias_text(self, name, key):
+        """`using Floats = View<float>`: a name that cannot stand for a second version of the struct, so the struct itself is written"""
+        for i in self.items:
+            if i.kind == "type" and i.name == name and i.cursors[0].kind in ("TypedefDecl", "TypeAliasDecl"):
+                d = record_of(i.cursors[0].type)
+                if d is not None and d.location[:2] == key.decl.location[:2] and self.new_names(key):
+                    return self.with_names(self.type_text(i.cursors[0].type), key)
+        return None
+
+    def versions(self, it):
+        """for a struct used with several kinds of memory: each combination, the original name first"""
+        for c in it.cursors:
+            if c.kind in RECORDS:
+                keys = {suffix(k): k for k in self.shape_names.values() if k.decl.location[:2] == c.location[:2]}
+                if keys:
+                    return keys
+        return {}
+
+    def record_text(self, it, key=None):
+        """key: which version of a struct that exists in several"""
         src = self.src(it.file)
+        shape = self.shape_of(key.decl).fill(key) if key is not None else None
+        top = [c for c in it.cursors if c.kind in RECORDS]
+        mine = {f.location[:2] for c in top for f in self.record_fields(c)} if shape else ()
         e = Edits()
         skip, bases = [], []
 
@@ -707,15 +740,14 @@ class MetalUnit(Unit):
                 if f != it.file:
                     continue
                 if k.kind in FUNCS:
-                    self._method(k, e, skip)
+                    self._method(k, e, skip, c, key if c in top else None)
                 elif k.kind == "FriendDecl":
                     t = src.next(k.end[1])
                     skip.append((s, t.end if t and t.text == ";" else k.end[1]))
                 elif k.kind == "FieldDecl":
-                    n = levels_of(k.type)
-                    if n:
-                        lv = self.fields.get(k.location[:2]) or [None] * n
-                        self._place(e, it.file, s, k.location[1], lv)
+                    at = k.location[:2]
+                    lv = shape.fields.get(at) if at in mine else None
+                    fields.setdefault(s, []).append((k, lv or self.fields.get(at) or [None] * levels_of(k.type)))
                 elif k.kind == "VarDecl":
                     t = src.next(s)
                     while t.text in ("static", "constexpr", "inline"):
@@ -725,16 +757,23 @@ class MetalUnit(Unit):
                     visit(k)
                 elif k.kind == "C++ base class specifier":
                     bases.append((c, k))
+        fields = {}
         for c in it.cursors:
             if c.kind in RECORDS:
                 visit(c)
+                for group in fields.values():
+                    if any(lv for _k, lv in group):
+                        fl = Flow.__new__(Flow)
+                        fl.unit, fl.in_macro, fl.edit = self, [], lambda f, a, b, x: e.replace(a, b, x)
+                        fl._declarators([k for k, _lv in group], [lv for _k, lv in group])
+                fields.clear()
             elif c.kind in ("TypedefDecl", "TypeAliasDecl") and levels_of(c.type) and not any(k.kind in RECORDS for k in it.cursors):
                 eq = src.next(it.start, "=")
                 if c.kind == "TypeAliasDecl" and eq:
                     self._place(e, it.file, src.next(eq.end).start, it.end - 1, [None] * 4)
                 else:
                     self._place(e, it.file, src.next(it.start).end, c.location[1], [None] * 4)
-        self._flatten(it, bases, e)
+        self._flatten(it, bases, e, key)
         for c in it.cursors:
             if any(k.kind == "CXXMethod" and k.is_virtual for k in c.kids):
                 self.diags.add("C2M102", self.where(it.file, it.start), "%s has virtual functions" % it.name)
@@ -747,7 +786,7 @@ class MetalUnit(Unit):
                 if t.text in ("private", "protected"):
                     e.replace(t.start, t.end, "public")          # its friends are printed as ordinary functions
         for c in it.cursors:
-            self._shared_ctor(it, c, e)
+            self._shared_ctor(it, c, e, key)
         for s, t in skip:
             # take the blank space before it too
             b = s
@@ -757,9 +796,14 @@ class MetalUnit(Unit):
                 b -= 1
             e.items = [x for x in e.items if not (s <= x[0] and x[1] <= t)]
             e.replace(b, t, "")
+        names = self.new_names(key) if key is not None else {}
+        for c in top if names else ():          # its own name: after `struct`, and after the closing brace of a typedef
+            for t in src.between(it.start, it.end):
+                if t.text in names and (t.start < src.next(c.location[1], "{").start or t.start >= c.end[1]):
+                    e.replace(t.start, t.end, names[t.text])
         return self.render(it.file, it.start, it.end, e)
 
-    def _flatten(self, it, bases, e):
+    def _flatten(self, it, bases, e, key=None):
         """Metal has no derived classes: copy the members of simple bases into the class"""
         src = self.src(it.file)
         done = set()
@@ -778,11 +822,12 @@ class MetalUnit(Unit):
                 done.add(c.location[:2])
                 colon = src.next(c.location[1], ":")
                 e.replace(colon.start, brace.start, "")
-            body = self.record_text(base)
+            part = self.part(self.shape_of(key.decl).fill(key), d).key(True) if key is not None and self.is_split(d) else None
+            body = self.record_text(base, part)
             inner = body[body.index("{") + 1:body.rindex("}")].strip()
             e.insert(brace.end, "\n    // from %s\n    %s%s%s\n    // end of %s\n   " % (base.name, "public:\n    " if c.kind == "ClassDecl" else "", inner, "\n    private:" if c.kind == "ClassDecl" else "", base.name))
 
-    def _shared_ctor(self, it, c, e):
+    def _shared_ctor(self, it, c, e, key=None):
         """a class with constructors needs an extra empty one to be declared in threadgroup memory"""
         if c.kind not in RECORDS or not any(k.kind == "CXXConstructor" for k in c.kids):
             return
@@ -797,7 +842,7 @@ class MetalUnit(Unit):
         if used:
             src = self.src(it.file)
             brace = src.next(c.location[1], "{")
-            e.insert(brace.end, " public: %s() threadgroup {}" % c.name)
+            e.insert(brace.end, " public: %s() threadgroup {}" % (self.new_names(key).get(c.name, c.name) if key is not None else c.name))
 
     def _place(self, e, file, s, stop, lv):
         fl = Flow.__new__(Flow)
@@ -805,7 +850,7 @@ class MetalUnit(Unit):
         fl.edit = lambda f, a, b, x: e.replace(a, b, x)
         fl.place(file, s, stop, list(lv))
 
-    def _method(self, k, e, skip):
+    def _method(self, k, e, skip, owner, key):
         f, s, _ = k.start
         src = self.src(f)
         end = k.end[1]
@@ -816,14 +861,15 @@ class MetalUnit(Unit):
         t = src.next(end)
         stop = t.end if t and t.text == ";" else end
         fn = self.functions.get(d.location[:2])
-        if fn is None or not fn.variants or re.search(r"=\s*delete$", text):
+        fits = lambda v: key is None or v.shape is None or suffix(v.shape) == suffix(key)
+        if fn is None or not any(fits(v) for v in fn.variants.values()) or re.search(r"=\s*delete$", text):
             skip.append((s, stop))
             return
         if k.is_definition:
-            parts = [t for _, t in self.variants_in_order(fn)]
+            parts = [t for _, t in self.variants_in_order(fn, fits)]
         else:
             parts = []
-            for v in fn.variants.values():
+            for v in filter(fits, fn.variants.values()):
                 p = self.prototype(v, k)
                 if p not in parts:
                     parts.append(p)
@@ -888,6 +934,32 @@ class MetalUnit(Unit):
             i -= 1
         return src.text[start:it.start].rstrip() + "\n" if start < it.start else ""
 
+    def _print_versions(self, several, pieces):
+        """structs that point to different memory in different places: print the versions that the code printed so far uses, and those they use"""
+        words, done = {t.text for _, _, p in pieces for t in lex(p) if t.kind == "ident"}, {}
+        while True:
+            new = []
+            for it in several:
+                names = [n for c in it.cursors if c.kind in RECORDS or c.kind == "TypedefDecl" for n in [c.name.split("<")[0]]]
+                keys = dict({"": None}, **self.versions(it))
+                for x, key in sorted(keys.items()):
+                    if (id(it), x) not in done and any(n + x in words for n in names):
+                        if key is None:
+                            d = next((c for c in it.cursors if self.is_split(c)), None) or next((record_of(c.type) for c in it.cursors if c.kind == "TypedefDecl"), None)
+                            key = self.shape_of(d).everywhere("device").key(True) if d is not None else None
+                        done[(id(it), x)] = text = self.record_text(it, key)
+                        new.append(text)
+            if not new:
+                break
+            words |= {t.text for p in new for t in lex(p) if t.kind == "ident"}
+        for it in several:
+            mine = [x for i, x in done if i == id(it)]
+            if mine:
+                pieces.append((it, "type", "\n".join(done[(id(it), x)].strip() for x in sorted(mine))))
+            if len(mine) > 1:
+                name = next(c.name.split("<")[0] for c in reversed(it.cursors) if c.kind in RECORDS or c.kind == "TypedefDecl")
+                self.diags.add("C2M012", self.where(it.file, it.start), ", ".join(name + x for x in sorted(mine)))
+
     def metal_source(self):
         self.collect_needs()
         pieces = []
@@ -896,6 +968,7 @@ class MetalUnit(Unit):
             if fn.variants and self.explicit(fn.cursor) and not fn.is_method:
                 special.setdefault(fn.cursor.template.location[:2], []).extend(fn.variants.values())
         self.name_kernels()
+        several = []
         for it in self.items:
             if it.kind == "func":
                 for c in it.cursors:
@@ -919,7 +992,7 @@ class MetalUnit(Unit):
                         else:
                             vs = self.variants_in_order(fn)
                             if len(vs) > 1:
-                                self.diags.add("C2M003", self.where(it.file, it.start), "%s: %s" % (fn.name, ", ".join(sorted({"/".join(x for s in v.spaces for x in s) or (v.this or "") for v, _ in vs}))))
+                                self.diags.add("C2M003", self.where(it.file, it.start), "%s: %s" % (fn.name, ", ".join(sorted({self.memory_of(v) for v, _ in vs}))))
                             pieces.append((it, "func", "\n".join(t for _, t in vs)))
                     elif not fn.kernel:
                         done = []
@@ -929,7 +1002,10 @@ class MetalUnit(Unit):
                                 done.append(p)
                         pieces.append((it, "func", "\n".join(done)))
             elif it.needed and it.kind == "type":
-                pieces.append((it, "type", self.record_text(it)))
+                if any(self.is_split(c) for c in it.cursors if c.kind in RECORDS) or any(self.is_split(record_of(c.type)) for c in it.cursors if c.kind == "TypedefDecl"):
+                    several.append(it)
+                else:
+                    pieces.append((it, "type", self.record_text(it)))
             elif it.needed and it.kind == "var":
                 if any(c.location[:2] in self.globals for c in it.cursors):
                     continue
@@ -939,6 +1015,7 @@ class MetalUnit(Unit):
                 names = re.findall(r"\w+", t)
                 if names and (any(names[-1] in p[0].ns for p in pieces) or {"cooperative_groups", "cub"} & set(names)) and "std" not in names:
                     pieces.append((it, "using", self.render(it.file, it.start, it.end)))
+        self._print_versions(several, pieces)
         for v in self.reached:
             for code, where, detail in v.diags:
                 self.diags.add(code, where, detail, v.fn.name if v.fn.kernel else None)

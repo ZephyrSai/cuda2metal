@@ -34,6 +34,9 @@ CODES = {
                "The kernel can return while other threads of the block still have a barrier ahead of them. CUDA lets the others carry on. Metal expects every thread to reach every barrier, and the GPU may wait for ever, which can freeze the Mac.",
                "Instead of returning, keep the thread going and skip its work: wrap the work in if (...). `cuda2metal check` runs the kernel on the CPU first and does not give it to the GPU if this happens."),
     # things that need a person
+    "C2M012": (NOTE, "struct printed for several memory spaces",
+               "Values of this struct point to different kinds of memory (device, threadgroup, thread) in different places. Metal puts the memory space in the pointer's type, so the file has one struct per combination, for example Span and Span_threadgroup.",
+               "Nothing. The one with the original name points to device memory and is what the host fills in."),
     "C2M101": (STOP, "goto", "Metal has no goto.", "Restructure with a flag, a loop and break, or a helper function with early returns."),
     "C2M102": (STOP, "virtual functions, or a base class that cannot be copied in", "Metal has no derived classes. Members of simple base classes are copied into the class. That does not work for virtual functions, template bases, or bases whose constructors are used.", "Make the base a member, and replace virtual calls with a switch on a type tag or with templates."),
     "C2M103": (STOP, "pointer used for two memory spaces", "One variable is given pointers to different kinds of memory, for example threadgroup in one branch and device in another. A Metal pointer has exactly one.", "Split the variable, or move the code after the branch into a function and call it from each side."),
