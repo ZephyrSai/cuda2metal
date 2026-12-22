@@ -300,6 +300,12 @@ class Output(unittest.TestCase):
         self.assertEqual(p.diags.blocking, [])
         self.assertIn("c2m::with_pointers(g, {0u})", h)         # the runtime has to know that there is a pointer inside
 
+    def test_template_method_defined_outside(self):
+        _, m, _ = translate("template <class T> struct Ring { T* p; __device__ Ring(T* q); __device__ T at(const int* i) const; };\ntemplate <class T> __device__ Ring<T>::Ring(T* q) : p(q) {}\n"
+                            "template <class T> __device__ T Ring<T>::at(const int* i) const { return p[*i]; }\n__global__ void k(float* a) { int l = 1; Ring<float> r(a); a[0] = r.at(&l); }")
+        self.assertIn("Ring<T>::Ring(device T* q) : p(q) {}", m)
+        self.assertIn("T Ring<T>::at(thread const int* i) const", m)
+
     def test_kernel_names(self):
         self.assertEqual(variant_name("scale", ["unsigned long long", "-3", "View<float, 4>"]), "scale_unsigned_long_long__3_View_float_4")
         _, m, _ = translate("template <typename T> __global__ void k(T* a) { a[0] = 1; }\nvoid go() { k<int><<<1, 1>>>(nullptr); k<unsigned char><<<1, 1>>>(nullptr); }")
