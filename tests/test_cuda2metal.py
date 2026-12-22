@@ -269,6 +269,37 @@ class Output(unittest.TestCase):
         _, m, _ = translate(code, ["--strict-double"])
         self.assertIn("a[1] * F64(0.1, 0x3fb999999999999aul)", m)
 
+    def test_one_kind_of_memory_keeps_the_struct_as_it_was(self):
+        p, m, _ = translate("struct Span { float* p; int n; };\n__device__ float first(Span s) { return s.p[0]; }\n__global__ void k(float* a) { __shared__ float t[4]; Span s{t, 4}; a[0] = first(s); }")
+        self.assertIn("struct Span { threadgroup float* p; int n; };", m)
+        self.assertIn("float first(Span s) { return s.p[0]; }", m)
+        self.assertEqual([d[0] for d in p.diags.items], [])
+
+    def test_two_kinds_of_memory_make_two_structs(self):
+        p, m, h = translate("// a run of numbers\nstruct Span { float* p; int n; };\n__device__ float first(Span s) { return s.p[0]; }\n__global__ void k(float* a, Span g) { __shared__ float t[4]; Span s{t, 4}, d{a, 4}; a[0] = first(s) + first(d) + first(g); }")
+        self.assertIn("struct Span { device float* p; int n; };", m)
+        self.assertIn("struct Span_threadgroup { threadgroup float* p; int n; };", m)
+        self.assertIn("float first(Span s)", m)
+        self.assertIn("float first(Span_threadgroup s)", m)
+        self.assertIn("Span_threadgroup s{t, 4}; Span d{a, 4};", m)
+        self.assertIn("constant Span& g", m)
+        self.assertEqual(p.diags.blocking, [])
+        self.assertIn("C2M012", {d[0] for d in p.diags.items})
+        self.assertNotIn("Span_threadgroup", h)
+
+    def test_a_struct_that_changes_memory_is_reported(self):
+        p, _, _ = translate("struct Span { float* p; int n; };\n__global__ void k(float* a) { __shared__ float t[4]; Span s{t, 4}; if (a[0]) s.p = a; a[1] = s.p[0]; }")
+        self.assertIn("C2M103", {d[0] for d in p.diags.items})
+
+    def test_template_struct_in_two_kinds_of_memory(self):
+        p, m, h = translate("template <class T> struct View { T* p; int n; };\ntemplate <class T> __device__ T first(View<T> v) { return v.p[0]; }\n"
+                            "__global__ void k(float* a, View<float> g) { __shared__ float t[4]; View<float> s{t, 4}; a[0] = first(s) + first(g); }\nvoid go(float* a) { View<float> v{a, 4}; k<<<1, 1>>>(a, v); }")
+        self.assertIn("template <class T> struct View_threadgroup { threadgroup T* p; int n; };", m)
+        self.assertIn("template <class T> T first(View_threadgroup<T> v)", m)
+        self.assertIn("View_threadgroup<float> s{t, 4};", m)
+        self.assertEqual(p.diags.blocking, [])
+        self.assertIn("c2m::with_pointers(g, {0u})", h)         # the runtime has to know that there is a pointer inside
+
     def test_kernel_names(self):
         self.assertEqual(variant_name("scale", ["unsigned long long", "-3", "View<float, 4>"]), "scale_unsigned_long_long__3_View_float_4")
         _, m, _ = translate("template <typename T> __global__ void k(T* a) { a[0] = 1; }\nvoid go() { k<int><<<1, 1>>>(nullptr); k<unsigned char><<<1, 1>>>(nullptr); }")
@@ -286,6 +317,7 @@ SAMPLES = {
     "C2M008": "__global__ void k(int* a) { a[0] = (int)clock64(); }",
     "C2M009": "__device__ float2 operator+(float2 a, float2 b) { return make_float2(a.x + b.x, a.y + b.y); } __global__ void k(float2* a) { a[0] = a[1] + a[2]; }",
     "C2M010": "__global__ void k(int* a) { a[0] = a[1] * 0.5; }",
+    "C2M012": "struct S { int* p; }; __device__ int f(S s) { return *s.p; } __global__ void k(int* a) { int l = 1; S s{a}, t{&l}; a[0] = f(s) + f(t); }",
     "C2M101": "__global__ void k(int* a) { if (a[0]) goto end; a[1] = 1; end: a[2] = 1; }",
     "C2M011": "__global__ void k(int* a, int n) { if ((int)threadIdx.x >= n) return; a[threadIdx.x] = 1; __syncthreads(); a[threadIdx.x] = 2; }",
     "C2M102": "struct A { __device__ virtual int f() { return 1; } }; __global__ void k(A* b, int* o) { o[0] = b->f(); }",

@@ -1,7 +1,7 @@
 """Prints the host side: the original source with kernels replaced by functions that launch the Metal version."""
 import re
 
-from .analyze import FUNCS, RECORDS, levels_of, strip
+from .analyze import FUNCS, RECORDS, levels_of, own_fields, strip
 from .lexer import Edits, Source, lex
 from .metal import KEYWORDS
 
@@ -21,11 +21,10 @@ def pointer_fields(t, base=0):
         return []
     d = t.decl
     d = d if d.definition.null else d.definition
-    for f in d.kids:
-        if f.kind == "FieldDecl":
-            off = t.offset_of(f.name)
-            if off >= 0:
-                out += pointer_fields(f.type, base + off // 8)
+    for f in own_fields(d):
+        off = t.offset_of(f.name)
+        if off >= 0:
+            out += pointer_fields(f.type, base + off // 8)
     return out
 
 
@@ -44,11 +43,10 @@ def value_layout(t, base=0, out=None):
         elif d.kind == "UnionDecl":
             return None
         else:
-            for f in d.kids:
-                if f.kind == "FieldDecl":
-                    off = t.offset_of(f.name)
-                    if off >= 0:
-                        value_layout(f.type, base + off // 8, out)
+            for f in own_fields(d):
+                off = t.offset_of(f.name)
+                if off >= 0:
+                    value_layout(f.type, base + off // 8, out)
     elif t.spelling.replace("const ", "").replace("volatile ", "") in ("float", "double"):
         out.append("%s%d" % ("f" if "float" in t.spelling else "d", base))
     return ("%d:%s" % (t.size, "".join(out) or "i") if len(out) <= 64 else None) if top else None

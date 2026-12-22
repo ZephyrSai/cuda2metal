@@ -35,6 +35,7 @@ class _Type(C.Structure):
 
 
 _VISIT = C.CFUNCTYPE(C.c_int, _Cursor, _Cursor, C.c_void_p)
+_FIELD = C.CFUNCTYPE(C.c_int, _Cursor, C.c_void_p)
 _INCLUDE = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(_Location), C.c_uint, C.c_void_p)
 _P, _I, _U, _LL = C.c_void_p, C.c_int, C.c_uint, C.c_longlong
 
@@ -82,6 +83,7 @@ _API = {
     "clang_Type_getSizeOf": (_LL, [_Type]),
     "clang_Type_getAlignOf": (_LL, [_Type]),
     "clang_Type_getOffsetOf": (_LL, [_Type, C.c_char_p]),
+    "clang_Type_visitFields": (_U, [_Type, _FIELD, _P]),
     "clang_CXXMethod_isStatic": (_U, [_Cursor]),
     "clang_CXXMethod_isConst": (_U, [_Cursor]),
     "clang_CXXMethod_isVirtual": (_U, [_Cursor]),
@@ -216,6 +218,18 @@ class Type:
     @property
     def align(self):
         return _lib.clang_Type_getAlignOf(self.raw)
+
+    @property
+    def fields(self):
+        """a struct's own fields; unlike `kids` this works for template instantiations too"""
+        out = []
+
+        def add(c, _d):
+            out.append(Cursor(_Cursor.from_buffer_copy(c)))
+            return 1
+
+        _lib.clang_Type_visitFields(self.raw, _FIELD(add), None)
+        return out
 
     def offset_of(self, field):
         return _lib.clang_Type_getOffsetOf(self.raw, field.encode())
